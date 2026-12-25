@@ -10,9 +10,8 @@ Each lane eventually times two local implementations: a close port and a fast im
 
 - Linux is the intended benchmark OS
 - Python 3
-- `hyperfine`
 - The lane's rival: `rg` for `bgrep`
-- Optional: the Blood tool itself, and a CPU-tuned rival named by `--rg-v3` on the `bgrep` lane
+- Optional: the Blood tool itself, a CPU-tuned rival named by `--rg-v3`, and `perf` on a machine with a PMU
 
 ## Generate the corpus
 
@@ -52,9 +51,13 @@ Useful options:
 | `--parity-only` | Check output and exit codes, do not time |
 | `--runs 10` | Measured runs per binary |
 | `--warmup 3` | Warmup runs per binary |
+| `--sample-hz 100` | Monitor samples per second |
+| `--keep-samples` | Store the 100 Hz samples in `results.json` |
 | `--out bench/out` | Where JSON and Markdown reports go |
 
 The runner sets `LC_ALL=C`. It times a command only after that command matches the rival's exit code and stdout.
+
+Each timed command is a subprocess with a known PID. A monitor samples that PID about 100 times per second. The report gives mean and standard deviation.
 
 When `bgrep-rs-port` exists, the runner should time that binary in the same lane, under its own column.
 
@@ -62,7 +65,7 @@ When `bgrep-rs-port` exists, the runner should time that binary in the same lane
 
 A successful run writes:
 
-- `bench/out/results.json` — raw medians and parity hashes
-- `bench/out/results.md` — the same table for reading
+- `bench/out/results.json` — means, standard deviations, resource counters, and parity hashes
+- `bench/out/results.md` — the same tables for reading
 
 Do not commit generated corpora or local timing output. They depend on the machine.

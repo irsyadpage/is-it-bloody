@@ -19,6 +19,7 @@ Both must be real programs. Do not wrap `rg`, `jq`, `sort`, or the Blood binary.
 
 - Same corpus, same job, `LC_ALL=C`, stdout through a pipe.
 - Parity against the lane rival before timing: exit code and SHA-256 of stdout.
+- Time each command as its own subprocess, monitor that PID, and report mean and standard deviation.
 - Label every results column as Blood tool, rival, close port, or fast implementation.
 - Do not claim a language result from the fast implementation alone.
 

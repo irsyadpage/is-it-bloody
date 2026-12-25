@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Check a completed lane against its rival, then time that lane's workloads.
 
+Each timed command runs as its own subprocess. A monitor watches that PID and
+samples resource use about 100 times per second. The report gives the mean and
+standard deviation of the repeated runs.
+
 Only the bgrep lane is implemented today. Later Blood tools will add their
 own workloads under bench/<tool>/ and reuse this runner.
 """
@@ -18,6 +22,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = Path(__file__).resolve().parent
+if str(BENCH) not in sys.path:
+    sys.path.insert(0, str(BENCH))
+
+from monitor import pmu_status, run_monitored
+from stats import format_mean_stdev, summarize
+RESOURCE_KEYS = (
+    "wall_ms",
+    "user_ms",
+    "sys_ms",
+    "cpu_ms",
+    "max_rss_kib",
+    "sample_count",
+    "sampled_peak_rss_kib",
+    "threads",
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -29,11 +48,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rg", default="rg")
     parser.add_argument("--rg-v3", default="")
     parser.add_argument("--bgrep", default="bgrep")
-    parser.add_argument("--hyperfine", default="hyperfine")
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--sample-hz", type=int, default=100)
     parser.add_argument("--out", default=str(ROOT / "bench" / "out"))
     parser.add_argument("--parity-only", action="store_true")
+    parser.add_argument("--keep-samples", action="store_true")
     return parser.parse_args()
 
 
@@ -62,19 +82,26 @@ def sort_stdout(data: bytes) -> bytes:
     return out
 
 
-def run_capture(argv: list[str], cwd: Path) -> tuple[int, bytes, bytes]:
+def bench_env() -> dict[str, str]:
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
-    proc = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return env
+
+
+def run_capture(argv: list[str], cwd: Path) -> tuple[int, bytes, bytes]:
+    proc = subprocess.run(
+        argv,
+        cwd=cwd,
+        env=bench_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def candidate_argv(binary: str, extra: list[str], args: list[str], pin: str | None) -> list[str]:
-    argv = [binary, *extra, *args]
-    if pin and shutil.which("taskset"):
-        argv = ["taskset", "-c", pin, *argv]
-    return argv
+def candidate_argv(binary: str, extra: list[str], args: list[str]) -> list[str]:
+    return [binary, *extra, *args]
 
 
 def prepare_workdir(corpus: Path, compiler: Path, work: Path) -> None:
@@ -100,7 +127,8 @@ def write_markdown(path: Path, rows: list[dict], binaries: list[str]) -> None:
     lines = [
         "# Benchmark results",
         "",
-        "Median milliseconds. A row is listed only after stdout matched ripgrep.",
+        "Wall-clock time in milliseconds, reported as mean ± standard deviation.",
+        "A row is listed only after stdout matched ripgrep.",
         "",
         header,
         sep,
@@ -108,10 +136,42 @@ def write_markdown(path: Path, rows: list[dict], binaries: list[str]) -> None:
     for row in rows:
         cells = []
         for name in binaries:
-            value = row["median_ms"].get(name)
-            cells.append("" if value is None else f"{value:.3f}")
+            summary = ((row.get("metrics") or {}).get(name) or {}).get("wall_ms")
+            cells.append("" if not summary else format_mean_stdev(summary))
+        lines.append("| " + row["id"] + " | " + " | ".join(cells) + " |")
+
+    lines.extend(["", "## Peak RSS", "", "Peak resident memory in KiB, mean ± standard deviation.", "", header, sep])
+    for row in rows:
+        cells = []
+        for name in binaries:
+            summary = ((row.get("metrics") or {}).get(name) or {}).get("max_rss_kib")
+            cells.append("" if not summary else format_mean_stdev(summary, digits=1))
+        lines.append("| " + row["id"] + " | " + " | ".join(cells) + " |")
+
+    lines.extend(["", "## CPU time", "", "CPU runtime in milliseconds, mean ± standard deviation.", "", header, sep])
+    for row in rows:
+        cells = []
+        for name in binaries:
+            summary = ((row.get("metrics") or {}).get(name) or {}).get("cpu_ms")
+            cells.append("" if not summary else format_mean_stdev(summary))
         lines.append("| " + row["id"] + " | " + " | ".join(cells) + " |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def aggregate_runs(runs: list[dict], keep_samples: bool) -> dict[str, object]:
+    metrics: dict[str, object] = {}
+    for key in RESOURCE_KEYS:
+        values = [float(run[key]) for run in runs if run.get(key) is not None]
+        metrics[key] = summarize(values)
+    metrics["runs"] = [
+        {
+            key: run.get(key)
+            for key in ("pid", "exit_code", "wall_ms", "user_ms", "sys_ms", "cpu_ms", "max_rss_kib", "sample_count")
+        }
+        | ({"samples": run.get("samples")} if keep_samples else {})
+        for run in runs
+    ]
+    return metrics
 
 
 def main() -> int:
@@ -164,12 +224,17 @@ def main() -> int:
 
     prepare_workdir(corpus, compiler, work)
     suite = json.loads(workloads_path.read_text(encoding="utf-8"))
+    pmu = pmu_status()
     report = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "tool": args.tool,
         "corpus": str(corpus),
         "compiler": str(compiler),
         "parity_against": "rg",
+        "runs": args.runs,
+        "warmup": args.warmup,
+        "sample_hz": args.sample_hz,
+        "pmu": pmu,
         "workloads": [],
     }
 
@@ -179,7 +244,7 @@ def main() -> int:
         baseline = None
         parity_rows = []
         for name, binary, extra in binaries:
-            argv = candidate_argv(binary, extra, workload["args"], workload["pin_core"])
+            argv = candidate_argv(binary, extra, workload["args"])
             rc, stdout, stderr = run_capture(argv, work)
             compared = sort_stdout(stdout) if workload["verify_sort"] else stdout
             digest = sha256_bytes(compared)
@@ -210,7 +275,7 @@ def main() -> int:
             "summary": workload["summary"],
             "parity": parity_rows,
             "parity_ok": all(r["parity"] in ("baseline", "pass") for r in parity_rows),
-            "median_ms": {},
+            "metrics": {},
         }
         if not item["parity_ok"]:
             report["workloads"].append(item)
@@ -219,58 +284,57 @@ def main() -> int:
             report["workloads"].append(item)
             continue
 
-        hyperfine = which(args.hyperfine)
-        if not hyperfine:
-            print("hyperfine not found; parity passed, timings skipped", file=sys.stderr)
-            report["workloads"].append(item)
-            all_ok = False
-            continue
+        pin = workload.get("pin_core")
+        measured: dict[str, list[dict]] = {name: [] for name, _, _ in binaries}
+        timing_ok = True
+        for round_index in range(args.warmup + args.runs):
+            warmup = round_index < args.warmup
+            for name, binary, extra in binaries:
+                argv = candidate_argv(binary, extra, workload["args"])
+                try:
+                    result = run_monitored(
+                        argv,
+                        work,
+                        bench_env(),
+                        pin_core=pin,
+                        sample_hz=args.sample_hz,
+                    )
+                except Exception as err:
+                    print(f"  timing failed for {name}: {err}", file=sys.stderr)
+                    timing_ok = False
+                    all_ok = False
+                    break
+                if result["exit_code"] not in (0, 1):
+                    print(
+                        f"  {name}: unexpected exit {result['exit_code']} during timing",
+                        file=sys.stderr,
+                    )
+                    timing_ok = False
+                    all_ok = False
+                    break
+                if not warmup:
+                    measured[name].append(result)
+            if not timing_ok:
+                break
 
-        export = out_dir / f"hyperfine-{workload['id']}.json"
-        cmd = [
-            hyperfine,
-            "--warmup",
-            str(args.warmup),
-            "--runs",
-            str(args.runs),
-            "--output",
-            "pipe",
-            "--style",
-            "none",
-            "--export-json",
-            str(export),
-        ]
-        for name, binary, extra in binaries:
-            argv = candidate_argv(binary, extra, workload["args"], workload["pin_core"])
-            cmd.extend(["--command-name", name, " ".join(sh_quote(part) for part in argv)])
-        env = os.environ.copy()
-        env["LC_ALL"] = "C"
-        proc = subprocess.run(cmd, cwd=work, env=env)
-        if proc.returncode != 0 or not export.exists():
-            print(f"  timing failed for {workload['id']}", file=sys.stderr)
-            all_ok = False
-            report["workloads"].append(item)
-            continue
-        data = json.loads(export.read_text(encoding="utf-8"))
-        for result in data.get("results", []):
-            name = result.get("command_name") or result.get("name")
-            median = result.get("median")
-            if median is None:
-                median = (result.get("summary") or {}).get("time_wall_clock", {}).get("median")
-            if name and median is not None:
-                item["median_ms"][name] = median * 1000.0
-                print(f"  {name}: {median * 1000.0:.3f} ms")
+        if timing_ok:
+            for name, _, _ in binaries:
+                item["metrics"][name] = aggregate_runs(measured[name], args.keep_samples)
+                wall = item["metrics"][name]["wall_ms"]
+                rss = item["metrics"][name]["max_rss_kib"]
+                print(
+                    f"  {name}: {format_mean_stdev(wall)} ms, "
+                    f"RSS {format_mean_stdev(rss, digits=1)} KiB"
+                )
         report["workloads"].append(item)
 
     report["all_parity_ok"] = all(w["parity_ok"] for w in report["workloads"])
     (out_dir / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     write_markdown(out_dir / "results.md", report["workloads"], [name for name, _, _ in binaries])
     print(f"wrote {out_dir / 'results.json'}")
+    if not pmu.get("available"):
+        print(f"PMU unavailable: {pmu.get('reason')}")
     return 0 if all_ok and report["all_parity_ok"] else 1
-
-
-def sh_quote(value: str) -> str:
-    return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ cargo build --release -p bgrep-rs
 
 ## Run the `bgrep` benchmark
 
-You need Linux, Python 3, `hyperfine`, official `rg`, and optionally Blood `bgrep`.
+You need Linux, Python 3, official `rg`, and optionally Blood `bgrep`.
 
 ```sh
 python3 bench/gen_corpus.py bench/corpus
@@ -73,7 +73,7 @@ cargo build --release -p bgrep-rs
 python3 bench/run.py --tool bgrep
 ```
 
-`bench/run.py` refuses to record a time unless exit status and stdout match the lane's rival. Details are in [bench/README.md](bench/README.md).
+`bench/run.py` refuses to record a time unless exit status and stdout match the lane's rival. Each timed command runs as its own process, a monitor samples that PID, and the report gives mean and standard deviation. Details are in [bench/README.md](bench/README.md).
 
 ## How to read a result
 

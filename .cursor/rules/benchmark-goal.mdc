@@ -18,4 +18,6 @@ Do not wrap `rg`, `jq`, `sort`, or the Blood binary.
 
 Parity against the lane rival comes before timing: exit code and SHA-256 of stdout.
 
+Time each command as its own subprocess, monitor that PID, sample `/proc` about 100 times per second, and report mean and standard deviation. Record PMU counters when the machine can provide them.
+
 `bgrep-rs` is the fast `bgrep` implementation. `bgrep-rs-port` does not exist yet. Stay on `bgrep` until the roadmap says otherwise.

@@ -44,7 +44,7 @@ Every accepted row uses:
 - Stdout written through a pipe, not discarded to `/dev/null`
 - A parity check before timing
 
-For single-thread rows, the process is pinned to one core when `taskset` is available.
+For single-thread rows, the process is pinned to one core when the operating system allows it.
 
 The close port may use equivalent primitives, such as Rust `memchr` where Blood uses its own SIMD scan. The results notes must say where the port had to differ.
 
@@ -67,9 +67,21 @@ If parity fails, the row is rejected. A fast wrong answer is not a result.
 
 ## Timing
 
-The default timer is `hyperfine` with 3 warmup runs and 10 measured runs. The reported number is the median wall-clock time.
+Each measured command runs as its own subprocess. The runner knows that process ID.
 
-Wall-clock time is what a user waits for. Instruction counts are useful when the machine can collect them. They are not required for the comparison, and some virtual machines cannot provide them.
+A monitor watches the PID while the command runs. It records a `/proc/<pid>` sample about 100 times per second: resident memory, peak RSS, thread count, CPU time, and I/O counters. It also polls peak RSS continuously, so a short run is not missed between the 100 Hz samples.
+
+Stdout is drained through a pipe in 64 KiB reads.
+
+The default schedule is 3 warmup runs and 10 measured runs. Warmup runs are discarded. The reported wall-clock number is the **mean and standard deviation** of the measured runs. The same summary is kept for the resource counters.
+
+Wall-clock time is what a user waits for. Resource counters show how the process spent that time.
+
+## Hardware counters
+
+Instruction counts, cycles, and branch misses come from the CPU PMU. Some virtual machines cannot provide them. The runner probes for `perf` and records whether those counters are available.
+
+When a later machine has a PMU, those counters belong in the same report, collected in a separate pass so they do not disturb the wall-clock runs.
 
 ## Corpus
 
