@@ -20,14 +20,18 @@ The close port follows Blood `bgrep`'s strategy for the benchmarked job:
 - pair-probe literal scan, then a CountSink-style `-c` path that skips to the next newline
 - AVX2 newline, byte, and pair kernels, with a scalar fallback
 - regex search with primary hints `svc-00` through `svc-15`, secondary required literals `ms=8` and `ms=9`, and adaptive dispatch after dense hits
-- candidate regex lines verified with the `regex` crate
+- FatTeddy scan of those 16 primary hints
+- candidate regex lines verified with an ASCII DFA for the published pattern class
+- Pike and PCRE fallbacks for patterns the ASCII DFA cannot take
+- Unicode `-i` folds, multiline, context, encodings, and compressed-file search
 - parallel `pread` counts that scan complete windows in place
-- parallel directory walks, with `.ignore` / `.gitignore` checks
+- parallel directory walks, with `.ignore` / `.gitignore`, `.git/info/exclude`, and global gitignore checks
 - path-ordered output for `--sort path`
+- the Blood `cli.blood` flag surface, with default piped stdout still matching ripgrep
 
 It does not memory-map the 50 MB log. That is why its peak RSS on those rows is close to Blood `bgrep`, not to `rg`.
 
-Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Blood's regex compiler and DFA, Teddy SIMD tables, and some extra flags are still unfinished. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
+Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Directory listing still uses `read_dir`, and the optional cache is an in-process trigram table. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
 
 ## Fast implementation: `bgrep-rs`
 

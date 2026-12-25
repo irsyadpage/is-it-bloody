@@ -2,18 +2,23 @@
 //!
 //! Plain literals use Blood's pair-probe scanner. Regex patterns compile
 //! leading hints, an optional `alt_req_plan`, and a suffix check, then verify
-//! candidate lines with the `regex` crate.
+//! candidate lines with the ported byte DFA, Pike/PCRE program, or anchored
+//! prefix matcher. The `regex` crate is kept only when those engines cannot
+//! compile the pattern.
 
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::alt::AltPlan;
-use crate::cli::Cli;
+use crate::cli::{Cli, EngineKind};
 use crate::freq::lit_is_rarer;
 use crate::literal::{make_lit_probe, LitScanProbe};
+use crate::prog::{needs_pcre, CompileOpts, Program, Span};
+use crate::regex_eng::ByteMatcher;
 use crate::req::{
     any_has_nl, lead_literals, pick_alt_req_plan, required_literal_sets, try_build_suffix_check,
     SuffixCheck,
 };
+use crate::unicode::{ascii_fold_risk, find_folded};
 
 #[derive(Clone)]
 pub struct Matcher {
@@ -23,6 +28,12 @@ pub struct Matcher {
     alt_req_plan: Option<AltPlan>,
     suffix_check: Option<SuffixCheck>,
     suffix_skip: usize,
+    invert: bool,
+    max_count: Option<u64>,
+    anchored: Option<ByteMatcher>,
+    anchored_skip: usize,
+    program: Option<Program>,
+    fold: bool,
 }
 
 #[derive(Clone)]
@@ -31,13 +42,105 @@ enum MatcherInner {
         needle: Vec<u8>,
         probe: LitScanProbe,
     },
-    Regex(Regex),
+    Regex(RegexEngine),
     Slow {
         needle: Vec<u8>,
         ignore_case: bool,
         word: bool,
-        regex: Option<Regex>,
+        regex: Option<RegexEngine>,
     },
+}
+
+#[derive(Clone)]
+enum RegexEngine {
+    Byte(ByteMatcher),
+    Prog(Program),
+    Crate(Regex),
+}
+
+impl RegexEngine {
+    fn compile(pattern: &str, cli: &Cli, ignore_case: bool) -> Result<Self, String> {
+        let pcre = match cli.engine {
+            EngineKind::Pcre2 => true,
+            EngineKind::Auto => needs_pcre(pattern),
+            EngineKind::Default => false,
+        };
+        if !pcre && !ignore_case && !cli.multiline && pattern.bytes().all(|b| b < 0x80) {
+            if let Ok(byte) = ByteMatcher::compile(pattern) {
+                return Ok(Self::Byte(byte));
+            }
+        }
+        let opts = CompileOpts {
+            ignore_case,
+            unicode: !cli.no_unicode,
+            multiline: cli.multiline,
+            dotall: cli.multiline && cli.multiline_dotall,
+            pcre: pcre || needs_pcre(pattern),
+        };
+        if let Ok(prog) = Program::compile(pattern, &opts) {
+            return Ok(Self::Prog(prog));
+        }
+        let regex = RegexBuilder::new(pattern)
+            .case_insensitive(ignore_case)
+            .multi_line(cli.multiline)
+            .dot_matches_new_line(cli.multiline && cli.multiline_dotall)
+            .unicode(!cli.no_unicode)
+            .build()
+            .map_err(|e| format!("invalid pattern: {e}"))?;
+        Ok(Self::Crate(regex))
+    }
+
+    fn is_match(&self, line: &[u8]) -> bool {
+        match self {
+            Self::Byte(m) => m.is_match_line(line),
+            Self::Prog(p) => p.is_match(line),
+            Self::Crate(re) => re.is_match(line),
+        }
+    }
+
+    fn find_at(&self, line: &[u8], from: usize) -> Option<Span> {
+        match self {
+            Self::Byte(_) => {
+                // Byte DFA reports existence; spans come from a left-to-right scan.
+                let mut i = from;
+                while i <= line.len() {
+                    if self.is_match(&line[i..]) {
+                        let mut end = i;
+                        while end < line.len() && self.is_match(&line[i..=end]) {
+                            end += 1;
+                        }
+                        if end == i {
+                            end = (i + 1).min(line.len());
+                        }
+                        return Some(Span {
+                            start: i,
+                            end,
+                            caps: vec![Some((i, end))],
+                        });
+                    }
+                    i += 1;
+                }
+                None
+            }
+            Self::Prog(p) => p.find_at(line, from),
+            Self::Crate(re) => re.find_at(line, from).map(|m| Span {
+                start: m.start(),
+                end: m.end(),
+                caps: vec![Some((m.start(), m.end()))],
+            }),
+        }
+    }
+
+    fn uses_crate(&self) -> bool {
+        matches!(self, Self::Crate(_))
+    }
+
+    fn program(&self) -> Option<&Program> {
+        match self {
+            Self::Prog(p) => Some(p),
+            _ => None,
+        }
+    }
 }
 
 fn literal_inner(needle: Vec<u8>) -> MatcherInner {
@@ -47,7 +150,22 @@ fn literal_inner(needle: Vec<u8>) -> MatcherInner {
 
 impl Matcher {
     pub fn new(cli: &Cli) -> Result<Self, String> {
-        if !cli.word && !cli.ignore_case && (cli.fixed || is_plain_literal(&cli.pattern)) {
+        let ignore_case = effective_ignore_case(cli);
+        let mut pattern = cli.pattern.clone();
+        if cli.line_regexp {
+            if cli.fixed {
+                pattern = format!("^{}$", regex::escape(&pattern));
+            } else {
+                pattern = format!("^(?:{})$", pattern);
+            }
+        }
+        if !cli.word
+            && !ignore_case
+            && !cli.line_regexp
+            && !cli.multiline
+            && cli.engine == EngineKind::Default
+            && (cli.fixed || is_plain_literal(&pattern))
+        {
             return Ok(Self {
                 inner: literal_inner(cli.pattern.as_bytes().to_vec()),
                 prefilters: Vec::new(),
@@ -55,52 +173,117 @@ impl Matcher {
                 alt_req_plan: None,
                 suffix_check: None,
                 suffix_skip: 0,
+                invert: cli.invert,
+                max_count: cli.max_count,
+                anchored: None,
+                anchored_skip: 0,
+                program: None,
+                fold: false,
             });
         }
-        if !cli.word && !cli.ignore_case && !cli.fixed {
-            let regex = RegexBuilder::new(&cli.pattern)
-                .multi_line(false)
-                .dot_matches_new_line(false)
-                .build()
-                .map_err(|e| format!("invalid pattern: {e}"))?;
-            let compiled = compile_regex_hints(&cli.pattern);
+        if ignore_case
+            && cli.fixed
+            && !cli.word
+            && !cli.line_regexp
+            && !cli.no_unicode
+            && ascii_fold_risk(cli.pattern.as_bytes())
+        {
+            let engine = RegexEngine::compile(&regex::escape(&cli.pattern), cli, true)?;
             return Ok(Self {
-                inner: MatcherInner::Regex(regex),
+                inner: MatcherInner::Slow {
+                    needle: cli.pattern.as_bytes().to_vec(),
+                    ignore_case: true,
+                    word: false,
+                    regex: Some(engine),
+                },
+                prefilters: Vec::new(),
+                hint_plan: None,
+                alt_req_plan: None,
+                suffix_check: None,
+                suffix_skip: 0,
+                invert: cli.invert,
+                max_count: cli.max_count,
+                anchored: None,
+                anchored_skip: 0,
+                program: None,
+                fold: true,
+            });
+        }
+        if !cli.word && (!cli.fixed || cli.line_regexp) {
+            let engine = RegexEngine::compile(&pattern, cli, ignore_case)?;
+            let compiled = compile_regex_hints(&cli.pattern);
+            let (anchored, anchored_skip) = build_anchored(&cli.pattern, &compiled.hints, ignore_case, cli);
+            let program = engine.program().cloned();
+            return Ok(Self {
+                inner: MatcherInner::Regex(engine),
                 prefilters: compiled.hints,
                 hint_plan: compiled.hint_plan,
                 alt_req_plan: compiled.alt_req_plan,
                 suffix_check: compiled.suffix_check,
                 suffix_skip: compiled.suffix_skip,
+                invert: cli.invert,
+                max_count: cli.max_count,
+                anchored,
+                anchored_skip,
+                program,
+                fold: ignore_case,
             });
         }
 
-        let mut pattern = if cli.fixed {
+        let mut slow = if cli.fixed {
             regex::escape(&cli.pattern)
         } else {
             cli.pattern.clone()
         };
-        if cli.word {
-            pattern = format!(r"(?:^|\W)(?:{})(?:$|\W)", pattern);
+        if cli.line_regexp {
+            slow = format!("^(?:{})$", slow);
         }
-        let regex = RegexBuilder::new(&pattern)
-            .case_insensitive(cli.ignore_case)
-            .multi_line(false)
-            .dot_matches_new_line(false)
-            .build()
-            .map_err(|e| format!("invalid pattern: {e}"))?;
+        if cli.word {
+            slow = format!(r"(?:^|\W)(?:{})(?:$|\W)", slow);
+        }
+        let engine = RegexEngine::compile(&slow, cli, ignore_case)?;
+        let program = engine.program().cloned();
         Ok(Self {
             inner: MatcherInner::Slow {
                 needle: cli.pattern.as_bytes().to_vec(),
-                ignore_case: cli.ignore_case,
+                ignore_case,
                 word: cli.word,
-                regex: Some(regex),
+                regex: Some(engine),
             },
             prefilters: Vec::new(),
             hint_plan: None,
             alt_req_plan: None,
             suffix_check: None,
             suffix_skip: 0,
+            invert: cli.invert,
+            max_count: cli.max_count,
+            anchored: None,
+            anchored_skip: 0,
+            program,
+            fold: ignore_case,
         })
+    }
+
+    pub fn invert(&self) -> bool {
+        self.invert
+    }
+
+    pub fn max_count(&self) -> Option<u64> {
+        self.max_count
+    }
+
+    #[allow(dead_code)]
+    pub fn uses_regex_crate(&self) -> bool {
+        match &self.inner {
+            MatcherInner::Regex(engine) => engine.uses_crate(),
+            MatcherInner::Slow { regex, .. } => regex.as_ref().map(|e| e.uses_crate()).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn hint_plan_uses_teddy(&self) -> bool {
+        self.hint_plan.as_ref().map(|p| p.uses_teddy()).unwrap_or(false)
     }
 
     pub fn has_prefilter(&self) -> bool {
@@ -146,20 +329,96 @@ impl Matcher {
         }
     }
 
-    pub fn regex(&self) -> Option<&Regex> {
+    pub fn is_regex(&self) -> bool {
+        matches!(self.inner, MatcherInner::Regex(_))
+    }
+
+    pub fn anchored(&self) -> Option<&ByteMatcher> {
+        self.anchored.as_ref()
+    }
+
+    pub fn anchored_skip(&self) -> usize {
+        self.anchored_skip
+    }
+
+    pub fn fold(&self) -> bool {
+        self.fold
+    }
+
+    pub fn find_span(&self, line: &[u8], from: usize) -> Option<Span> {
         match &self.inner {
-            MatcherInner::Regex(re) => Some(re),
-            _ => None,
+            MatcherInner::Literal { needle, probe } => {
+                if needle.is_empty() {
+                    return Some(Span {
+                        start: from.min(line.len()),
+                        end: from.min(line.len()),
+                        caps: vec![Some((from.min(line.len()), from.min(line.len())))],
+                    });
+                }
+                if self.fold {
+                    let at = find_folded(line, needle, from)?;
+                    let end = at + needle.len();
+                    return Some(Span {
+                        start: at,
+                        end,
+                        caps: vec![Some((at, end.min(line.len())))],
+                    });
+                }
+                let at = crate::literal::find_lit(line, from, needle, *probe);
+                if at >= line.len() {
+                    None
+                } else {
+                    Some(Span {
+                        start: at,
+                        end: at + needle.len(),
+                        caps: vec![Some((at, at + needle.len()))],
+                    })
+                }
+            }
+            MatcherInner::Regex(engine) => engine.find_at(line, from),
+            MatcherInner::Slow { regex, needle, ignore_case, word } => {
+                if let Some(re) = regex {
+                    re.find_at(line, from)
+                } else {
+                    let _ = (needle, ignore_case, word);
+                    None
+                }
+            }
         }
     }
 
+    pub fn find_all_spans(&self, line: &[u8]) -> Vec<Span> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at <= line.len() {
+            let Some(span) = self.find_span(line, at) else {
+                break;
+            };
+            let next = if span.end > span.start {
+                span.end
+            } else {
+                span.start.saturating_add(1)
+            };
+            out.push(span);
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        out
+    }
+
+    pub fn program(&self) -> Option<&Program> {
+        self.program.as_ref()
+    }
+
     pub fn is_match(&self, line: &[u8]) -> bool {
-        match &self.inner {
+        let hit = match &self.inner {
             MatcherInner::Literal { needle, probe } => {
                 needle.is_empty()
                     || crate::literal::find_lit(line, 0, needle, *probe) < line.len()
             }
-            MatcherInner::Regex(re) => re.is_match(line),
+            MatcherInner::Regex(engine) => engine.is_match(line),
             MatcherInner::Slow {
                 needle,
                 ignore_case,
@@ -168,14 +427,34 @@ impl Matcher {
             } => {
                 if *ignore_case || *word {
                     if let Some(re) = regex {
-                        return re.is_match(line);
+                        re.is_match(line)
+                    } else {
+                        literal_match(line, needle, *ignore_case, *word)
                     }
-                    return literal_match(line, needle, *ignore_case, *word);
+                } else {
+                    regex.as_ref().map(|re| re.is_match(line)).unwrap_or(false)
                 }
-                regex.as_ref().map(|re| re.is_match(line)).unwrap_or(false)
             }
+        };
+        if self.invert {
+            !hit
+        } else {
+            hit
         }
     }
+}
+
+fn effective_ignore_case(cli: &Cli) -> bool {
+    if cli.case_sensitive {
+        return false;
+    }
+    if cli.ignore_case {
+        return true;
+    }
+    if cli.smart_case {
+        return !cli.pattern.bytes().any(|b| b.is_ascii_uppercase());
+    }
+    false
 }
 
 struct CompiledHints {
@@ -184,6 +463,43 @@ struct CompiledHints {
     alt_req_plan: Option<AltPlan>,
     suffix_check: Option<SuffixCheck>,
     suffix_skip: usize,
+}
+
+fn build_anchored(
+    pattern: &str,
+    hints: &[Vec<u8>],
+    ignore_case: bool,
+    cli: &Cli,
+) -> (Option<ByteMatcher>, usize) {
+    if ignore_case
+        || cli.multiline
+        || cli.line_regexp
+        || cli.word
+        || hints.len() != 1
+        || hints[0].len() < 2
+        || !hints[0].iter().all(|&b| b.is_ascii())
+        || pattern.contains('^')
+        || pattern.contains('$')
+        || pattern.contains("\\b")
+        || pattern.contains("\\B")
+    {
+        return (None, 0);
+    }
+    let hlen = hints[0].len();
+    let mut plain_pref = pattern.len() > hlen && pattern.as_bytes()[..hlen] == hints[0][..];
+    if plain_pref {
+        if let Some(&nx) = pattern.as_bytes().get(hlen) {
+            if matches!(nx, b'?' | b'*' | b'+' | b'{' | b'|') {
+                plain_pref = false;
+            }
+        }
+    }
+    let body = if plain_pref { &pattern[hlen..] } else { pattern };
+    let aq = format!("^(?:{body})");
+    match ByteMatcher::compile_anchored(&aq) {
+        Ok(am) => (Some(am), if plain_pref { hlen } else { 0 }),
+        Err(_) => (None, 0),
+    }
 }
 
 fn compile_regex_hints(pattern: &str) -> CompiledHints {
@@ -670,24 +986,11 @@ mod tests {
     fn benchmark_regex_secondary_plan_is_ms8_ms9() {
         let cli = crate::cli::Cli {
             pattern: r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}".to_string(),
-            paths: Vec::new(),
-            mode: crate::cli::Mode::Lines,
-            line_number: false,
-            with_filename: None,
-            quiet: false,
-            fixed: false,
-            ignore_case: false,
-            word: false,
-            threads: 1,
-            sort: crate::cli::SortMode::None,
-            hidden: false,
-            no_ignore: false,
-            globs: Vec::new(),
-            types: Vec::new(),
-            help: false,
-            version: false,
+            ..crate::cli::Cli::default()
         };
         let m = crate::matcher::Matcher::new(&cli).unwrap();
+        assert!(!m.uses_regex_crate());
+        assert!(m.hint_plan_uses_teddy());
         let hints: Vec<String> = m
             .hints()
             .iter()
@@ -715,5 +1018,42 @@ mod tests {
     fn optional_suffix_is_not_required() {
         let got = as_strings(regex_prefilters(r"https?://"));
         assert_eq!(got, vec!["http".to_string()]);
+    }
+
+    #[test]
+    fn unicode_fold_matches_long_s() {
+        let cli = crate::cli::Cli {
+            pattern: "s".into(),
+            ignore_case: true,
+            fixed: true,
+            ..crate::cli::Cli::default()
+        };
+        let m = crate::matcher::Matcher::new(&cli).unwrap();
+        assert!(m.is_match("ſ".as_bytes()));
+        assert!(m.is_match(b"S"));
+    }
+
+    #[test]
+    fn pcre_lookahead_compiles_and_matches() {
+        let cli = crate::cli::Cli {
+            pattern: r"foo(?=bar)".into(),
+            engine: crate::cli::EngineKind::Pcre2,
+            ..crate::cli::Cli::default()
+        };
+        let m = crate::matcher::Matcher::new(&cli).unwrap();
+        assert!(m.is_match(b"foobar"));
+        assert!(!m.is_match(b"foobaz"));
+    }
+
+    #[test]
+    fn lazy_repeat_compiles() {
+        let cli = crate::cli::Cli {
+            pattern: r"a.*?b".into(),
+            ..crate::cli::Cli::default()
+        };
+        let m = crate::matcher::Matcher::new(&cli).unwrap();
+        assert!(m.is_match(b"aXXb"));
+        let spans = m.find_all_spans(b"aXXbYY");
+        assert_eq!(spans[0].end, 4);
     }
 }

@@ -1,0 +1,1428 @@
+//! Ordered PikeVM and PCRE-style backtracking engines for patterns the ASCII
+//! DFA cannot take: Unicode, lazy/possessive repeats, lookaround, captures,
+//! and `-P` backreferences.
+
+use crate::unicode::{decode_scalar, fold_eq, is_word_char, property};
+
+const MAX_PROG: usize = 8192;
+const PCRE_STEP_BUDGET: u32 = 2_000_000;
+
+#[derive(Clone, Debug)]
+pub enum ClassAtom {
+    Byte(u8),
+    Range(u8, u8),
+    Scalar(char),
+    Prop { name: String, negated: bool },
+    Digit { unicode: bool },
+    Word { unicode: bool },
+    Space { unicode: bool },
+    Any { dotall: bool },
+}
+
+#[derive(Clone, Debug)]
+pub enum Ast {
+    Empty,
+    Class { atoms: Vec<ClassAtom>, negated: bool },
+    Concat(Vec<Ast>),
+    Alt(Vec<Ast>),
+    Repeat {
+        inner: Box<Ast>,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        possessive: bool,
+    },
+    Group {
+        inner: Box<Ast>,
+        capture: Option<u32>,
+        name: Option<String>,
+    },
+    Start { abs: bool },
+    End { abs: bool },
+    WordBound { neg: bool, unicode: bool },
+    Look {
+        inner: Box<Ast>,
+        behind: bool,
+        positive: bool,
+    },
+    Backref(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Quant {
+    Greedy,
+    Lazy,
+    Possessive,
+}
+
+#[derive(Clone)]
+enum Op {
+    Char { atoms: Vec<ClassAtom>, negated: bool, next: u32 },
+    Split { a: u32, b: u32 },
+    Jmp { next: u32 },
+    Save { slot: u32, next: u32 },
+    AssertStart { abs: bool, next: u32 },
+    AssertEnd { abs: bool, next: u32 },
+    WordBound { neg: bool, unicode: bool, next: u32 },
+    Look { prog: Vec<Op>, start: u32, behind: bool, positive: bool, next: u32 },
+    Backref { slot: u32, next: u32 },
+    Match,
+}
+
+#[derive(Clone)]
+pub struct Program {
+    ops: Vec<Op>,
+    start: u32,
+    pub captures: u32,
+    pub names: Vec<(String, u32)>,
+    pub needs_pike: bool,
+    ignore_case: bool,
+    unicode: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub caps: Vec<Option<(usize, usize)>>,
+}
+
+pub struct CompileOpts {
+    pub ignore_case: bool,
+    pub unicode: bool,
+    pub multiline: bool,
+    pub dotall: bool,
+    pub pcre: bool,
+}
+
+impl Program {
+    pub fn compile(pattern: &str, opts: &CompileOpts) -> Result<Self, String> {
+        let mut p = Parser {
+            bytes: pattern.as_bytes(),
+            i: 0,
+            cap: 1,
+            names: Vec::new(),
+            unicode: opts.unicode,
+            pcre: opts.pcre,
+            ignore_case: opts.ignore_case,
+            multiline: opts.multiline,
+            dotall: opts.dotall,
+        };
+        let ast = p.parse_alt()?;
+        if p.i != p.bytes.len() {
+            return Err("trailing pattern bytes".into());
+        }
+        let needs_pike = ast_needs_pike(&ast);
+        let mut ops = Vec::new();
+        let match_id = add_op(&mut ops, Op::Match)?;
+        let start = compile_ast(&ast, match_id, &mut ops)?;
+        Ok(Self {
+            ops,
+            start,
+            captures: p.cap,
+            names: p.names,
+            needs_pike,
+            ignore_case: opts.ignore_case,
+            unicode: opts.unicode,
+            multiline: opts.multiline,
+            dotall: opts.dotall,
+        })
+    }
+
+    pub fn is_match(&self, hay: &[u8]) -> bool {
+        self.find_at(hay, 0).is_some()
+    }
+
+    pub fn find_at(&self, hay: &[u8], from: usize) -> Option<Span> {
+        if self.has_look_or_backref() {
+            pcre_find(self, hay, from)
+        } else {
+            pike_find(self, hay, from).or_else(|| pcre_find(self, hay, from))
+        }
+    }
+
+    pub fn find_all(&self, hay: &[u8]) -> Vec<Span> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at <= hay.len() {
+            let Some(span) = self.find_at(hay, at) else {
+                break;
+            };
+            let next = if span.end > span.start {
+                span.end
+            } else {
+                span.start + 1
+            };
+            out.push(span);
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        out
+    }
+
+    fn has_look_or_backref(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::Look { .. } | Op::Backref { .. }))
+    }
+}
+
+pub fn needs_pcre(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let n = b[i + 1];
+            if n.is_ascii_digit() && n != b'0' {
+                return true;
+            }
+            if n == b'k' || n == b'g' {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if b[i] == b'(' && i + 2 < b.len() && b[i + 1] == b'?' {
+            if b[i + 2] == b'=' || b[i + 2] == b'!' {
+                return true;
+            }
+            if b[i + 2] == b'<' && i + 3 < b.len() && (b[i + 3] == b'=' || b[i + 3] == b'!') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn ast_needs_pike(ast: &Ast) -> bool {
+    match ast {
+        Ast::Look { .. } | Ast::Backref(_) | Ast::WordBound { .. } => true,
+        Ast::Class { atoms, .. } => atoms.iter().any(|a| {
+            matches!(
+                a,
+                ClassAtom::Scalar(_) | ClassAtom::Prop { .. } | ClassAtom::Any { .. }
+            )
+        }),
+        Ast::Concat(v) | Ast::Alt(v) => v.iter().any(ast_needs_pike),
+        Ast::Repeat { inner, greedy, possessive, .. } => {
+            !*greedy || *possessive || ast_needs_pike(inner)
+        }
+        Ast::Group { inner, capture, .. } => capture.is_some() || ast_needs_pike(inner),
+        _ => false,
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    i: usize,
+    cap: u32,
+    names: Vec<(String, u32)>,
+    unicode: bool,
+    pcre: bool,
+    ignore_case: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.i).copied()
+    }
+    fn bump(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.i += 1;
+        Some(b)
+    }
+
+    fn parse_alt(&mut self) -> Result<Ast, String> {
+        let mut arms = vec![self.parse_concat()?];
+        while self.peek() == Some(b'|') {
+            self.i += 1;
+            arms.push(self.parse_concat()?);
+        }
+        if arms.len() == 1 {
+            Ok(arms.pop().unwrap())
+        } else {
+            Ok(Ast::Alt(arms))
+        }
+    }
+
+    fn parse_concat(&mut self) -> Result<Ast, String> {
+        let mut parts = Vec::new();
+        while let Some(b) = self.peek() {
+            if b == b'|' || b == b')' {
+                break;
+            }
+            parts.push(self.parse_repeat()?);
+        }
+        match parts.len() {
+            0 => Ok(Ast::Empty),
+            1 => Ok(parts.pop().unwrap()),
+            _ => Ok(Ast::Concat(parts)),
+        }
+    }
+
+    fn parse_repeat(&mut self) -> Result<Ast, String> {
+        let atom = self.parse_atom()?;
+        let Some(b) = self.peek() else {
+            return Ok(atom);
+        };
+        let (min, max) = match b {
+            b'*' => {
+                self.i += 1;
+                (0, None)
+            }
+            b'+' => {
+                self.i += 1;
+                (1, None)
+            }
+            b'?' => {
+                self.i += 1;
+                (0, Some(1))
+            }
+            b'{' => {
+                if let Some(q) = self.try_counted()? {
+                    q
+                } else {
+                    return Ok(atom);
+                }
+            }
+            _ => return Ok(atom),
+        };
+        let mut greedy = true;
+        let mut possessive = false;
+        if self.peek() == Some(b'?') {
+            self.i += 1;
+            greedy = false;
+        } else if self.peek() == Some(b'+') {
+            self.i += 1;
+            possessive = true;
+            greedy = true;
+        }
+        Ok(Ast::Repeat {
+            inner: Box::new(atom),
+            min,
+            max,
+            greedy,
+            possessive,
+        })
+    }
+
+    fn try_counted(&mut self) -> Result<Option<(u32, Option<u32>)>, String> {
+        let start = self.i;
+        self.i += 1;
+        let min = match self.parse_u32() {
+            Some(n) => n,
+            None => {
+                self.i = start;
+                return Ok(None);
+            }
+        };
+        let max = if self.peek() == Some(b',') {
+            self.i += 1;
+            if self.peek() == Some(b'}') {
+                None
+            } else {
+                match self.parse_u32() {
+                    Some(n) => Some(n),
+                    None => {
+                        self.i = start;
+                        return Ok(None);
+                    }
+                }
+            }
+        } else {
+            Some(min)
+        };
+        if self.peek() != Some(b'}') {
+            self.i = start;
+            return Ok(None);
+        }
+        self.i += 1;
+        if let Some(m) = max {
+            if m < min {
+                return Err("invalid repeat range".into());
+            }
+        }
+        Ok(Some((min, max)))
+    }
+
+    fn parse_u32(&mut self) -> Option<u32> {
+        let start = self.i;
+        let mut n = 0u32;
+        while let Some(b) = self.peek() {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            n = n.saturating_mul(10).saturating_add((b - b'0') as u32);
+            self.i += 1;
+        }
+        if self.i == start {
+            None
+        } else {
+            Some(n)
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<Ast, String> {
+        match self.bump() {
+            Some(b'.') => Ok(Ast::Class {
+                atoms: vec![ClassAtom::Any { dotall: self.dotall }],
+                negated: false,
+            }),
+            Some(b'^') => Ok(Ast::Start {
+                abs: !self.multiline,
+            }),
+            Some(b'$') => Ok(Ast::End {
+                abs: !self.multiline,
+            }),
+            Some(b'(') => self.parse_group(),
+            Some(b'[') => self.parse_class(),
+            Some(b'\\') => self.parse_escape(),
+            Some(b')') | Some(b'|') => Err("unexpected meta".into()),
+            Some(b'*') | Some(b'+') | Some(b'?') => Err("quantifier without atom".into()),
+            Some(b) if b < 0x80 => Ok(self.literal_byte(b)),
+            Some(b) => {
+                self.i -= 1;
+                let (c, w) = decode_scalar(self.bytes, self.i).ok_or("bad utf-8 in pattern")?;
+                self.i += w;
+                Ok(self.literal_scalar(c))
+            }
+            None => Err("unexpected end of pattern".into()),
+        }
+    }
+
+    fn literal_byte(&self, b: u8) -> Ast {
+        if self.ignore_case && b.is_ascii_alphabetic() {
+            let lo = b.to_ascii_lowercase();
+            let hi = b.to_ascii_uppercase();
+            let mut atoms = vec![ClassAtom::Byte(lo), ClassAtom::Byte(hi)];
+            if self.unicode && (lo == b's' || lo == b'k') {
+                atoms.push(ClassAtom::Prop {
+                    name: format!("fold:{}", lo as char),
+                    negated: false,
+                });
+            }
+            Ast::Class {
+                atoms,
+                negated: false,
+            }
+        } else {
+            Ast::Class {
+                atoms: vec![ClassAtom::Byte(b)],
+                negated: false,
+            }
+        }
+    }
+
+    fn literal_scalar(&self, c: char) -> Ast {
+        if self.ignore_case {
+            Ast::Class {
+                atoms: vec![ClassAtom::Scalar(c), ClassAtom::Prop {
+                    name: format!("fold:{c}"),
+                    negated: false,
+                }],
+                negated: false,
+            }
+        } else {
+            Ast::Class {
+                atoms: vec![ClassAtom::Scalar(c)],
+                negated: false,
+            }
+        }
+    }
+
+    fn parse_group(&mut self) -> Result<Ast, String> {
+        let mut capture = None;
+        let mut name = None;
+        if self.peek() == Some(b'?') {
+            self.i += 1;
+            match self.bump() {
+                Some(b':') => {}
+                Some(b'i') | Some(b'm') | Some(b's') | Some(b'u') | Some(b'-') => {
+                    while let Some(b) = self.peek() {
+                        if b == b':' || b == b')' {
+                            break;
+                        }
+                        self.i += 1;
+                    }
+                    if self.peek() == Some(b':') {
+                        self.i += 1;
+                    } else if self.peek() == Some(b')') {
+                        self.i += 1;
+                        return Ok(Ast::Empty);
+                    }
+                }
+                Some(b'P') => {
+                    if self.bump() != Some(b'<') {
+                        return Err("bad named capture".into());
+                    }
+                    name = Some(self.parse_name(b'>')?);
+                    let id = self.cap;
+                    self.cap += 1;
+                    capture = Some(id);
+                    self.names.push((name.clone().unwrap(), id));
+                }
+                Some(b'<') => {
+                    if self.peek() == Some(b'=') || self.peek() == Some(b'!') {
+                        let positive = self.bump() == Some(b'=');
+                        let inner = self.parse_alt()?;
+                        if self.bump() != Some(b')') {
+                            return Err("unclosed lookbehind".into());
+                        }
+                        return Ok(Ast::Look {
+                            inner: Box::new(inner),
+                            behind: true,
+                            positive,
+                        });
+                    }
+                    name = Some(self.parse_name(b'>')?);
+                    let id = self.cap;
+                    self.cap += 1;
+                    capture = Some(id);
+                    self.names.push((name.clone().unwrap(), id));
+                }
+                Some(b'=') | Some(b'!') => {
+                    let positive = self.bytes[self.i - 1] == b'=';
+                    let inner = self.parse_alt()?;
+                    if self.bump() != Some(b')') {
+                        return Err("unclosed lookahead".into());
+                    }
+                    return Ok(Ast::Look {
+                        inner: Box::new(inner),
+                        behind: false,
+                        positive,
+                    });
+                }
+                Some(b'#') => {
+                    while let Some(b) = self.bump() {
+                        if b == b')' {
+                            break;
+                        }
+                    }
+                    return Ok(Ast::Empty);
+                }
+                _ => return Err("unsupported group".into()),
+            }
+        } else {
+            let id = self.cap;
+            self.cap += 1;
+            capture = Some(id);
+        }
+        let inner = self.parse_alt()?;
+        if self.bump() != Some(b')') {
+            return Err("unclosed group".into());
+        }
+        Ok(Ast::Group {
+            inner: Box::new(inner),
+            capture,
+            name,
+        })
+    }
+
+    fn parse_name(&mut self, end: u8) -> Result<String, String> {
+        let start = self.i;
+        while let Some(b) = self.peek() {
+            if b == end {
+                let name = std::str::from_utf8(&self.bytes[start..self.i])
+                    .map_err(|_| "bad capture name")?
+                    .to_string();
+                self.i += 1;
+                return Ok(name);
+            }
+            self.i += 1;
+        }
+        Err("unclosed capture name".into())
+    }
+
+    fn parse_class(&mut self) -> Result<Ast, String> {
+        let mut negated = false;
+        if self.peek() == Some(b'^') {
+            negated = true;
+            self.i += 1;
+        }
+        let mut atoms = Vec::new();
+        if self.peek() == Some(b']') {
+            atoms.push(ClassAtom::Byte(b']'));
+            self.i += 1;
+        }
+        while let Some(b) = self.peek() {
+            if b == b']' {
+                self.i += 1;
+                if atoms.is_empty() {
+                    return Err("empty class".into());
+                }
+                return Ok(Ast::Class { atoms, negated });
+            }
+            if b == b'[' && self.bytes.get(self.i + 1) == Some(&b':') {
+                self.i += 2;
+                let start = self.i;
+                while self.i + 1 < self.bytes.len()
+                    && !(self.bytes[self.i] == b':' && self.bytes[self.i + 1] == b']')
+                {
+                    self.i += 1;
+                }
+                let name = std::str::from_utf8(&self.bytes[start..self.i]).unwrap_or("");
+                self.i = (self.i + 2).min(self.bytes.len());
+                atoms.push(posix_atom(name, self.unicode));
+                continue;
+            }
+            let start_atom = self.parse_class_atom()?;
+            if self.peek() == Some(b'-') && self.bytes.get(self.i + 1) != Some(&b']') {
+                self.i += 1;
+                let end_atom = self.parse_class_atom()?;
+                match (start_atom, end_atom) {
+                    (ClassAtom::Byte(a), ClassAtom::Byte(b)) if a <= b => {
+                        atoms.push(ClassAtom::Range(a, b));
+                    }
+                    (ClassAtom::Scalar(a), ClassAtom::Scalar(b)) if a <= b => {
+                        for c in (a as u32)..=(b as u32) {
+                            if let Some(ch) = char::from_u32(c) {
+                                atoms.push(ClassAtom::Scalar(ch));
+                            }
+                        }
+                    }
+                    (a, _) => atoms.push(a),
+                }
+            } else {
+                atoms.push(start_atom);
+            }
+        }
+        Err("unclosed class".into())
+    }
+
+    fn parse_class_atom(&mut self) -> Result<ClassAtom, String> {
+        match self.bump() {
+            Some(b'\\') => self.parse_escape_atom(),
+            Some(b) if b < 0x80 => Ok(ClassAtom::Byte(b)),
+            Some(_) => {
+                self.i -= 1;
+                let (c, w) = decode_scalar(self.bytes, self.i).ok_or("bad utf-8 class")?;
+                self.i += w;
+                Ok(ClassAtom::Scalar(c))
+            }
+            None => Err("unclosed class".into()),
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<Ast, String> {
+        match self.peek() {
+            Some(b'b') => {
+                self.i += 1;
+                Ok(Ast::WordBound {
+                    neg: false,
+                    unicode: self.unicode,
+                })
+            }
+            Some(b'B') => {
+                self.i += 1;
+                Ok(Ast::WordBound {
+                    neg: true,
+                    unicode: self.unicode,
+                })
+            }
+            Some(b'A') => {
+                self.i += 1;
+                Ok(Ast::Start { abs: true })
+            }
+            Some(b'z') | Some(b'Z') => {
+                self.i += 1;
+                Ok(Ast::End { abs: true })
+            }
+            Some(b) if b.is_ascii_digit() && b != b'0' && self.pcre => {
+                self.i += 1;
+                Ok(Ast::Backref((b - b'0') as u32))
+            }
+            _ => {
+                let atom = self.parse_escape_atom()?;
+                Ok(Ast::Class {
+                    atoms: vec![atom],
+                    negated: false,
+                })
+            }
+        }
+    }
+
+    fn parse_escape_atom(&mut self) -> Result<ClassAtom, String> {
+        match self.bump() {
+            Some(b'd') => Ok(ClassAtom::Digit {
+                unicode: self.unicode,
+            }),
+            Some(b'D') => Ok(ClassAtom::Prop {
+                name: "notdigit".into(),
+                negated: false,
+            }),
+            Some(b'w') => Ok(ClassAtom::Word {
+                unicode: self.unicode,
+            }),
+            Some(b'W') => Ok(ClassAtom::Prop {
+                name: "notword".into(),
+                negated: false,
+            }),
+            Some(b's') => Ok(ClassAtom::Space {
+                unicode: self.unicode,
+            }),
+            Some(b'S') => Ok(ClassAtom::Prop {
+                name: "notspace".into(),
+                negated: false,
+            }),
+            Some(b'b') => Ok(ClassAtom::Prop {
+                name: "wordboundary-as-class".into(),
+                negated: false,
+            }),
+            Some(b'p') | Some(b'P') => {
+                let negated = self.bytes[self.i - 1] == b'P';
+                let name = if self.peek() == Some(b'{') {
+                    self.i += 1;
+                    let start = self.i;
+                    while self.peek().is_some() && self.peek() != Some(b'}') {
+                        self.i += 1;
+                    }
+                    let n = std::str::from_utf8(&self.bytes[start..self.i])
+                        .unwrap_or("")
+                        .to_string();
+                    if self.peek() == Some(b'}') {
+                        self.i += 1;
+                    }
+                    n
+                } else {
+                    let c = self.bump().ok_or("bad unicode property")?;
+                    (c as char).to_string()
+                };
+                Ok(ClassAtom::Prop { name, negated })
+            }
+            Some(b'n') => Ok(ClassAtom::Byte(b'\n')),
+            Some(b'r') => Ok(ClassAtom::Byte(b'\r')),
+            Some(b't') => Ok(ClassAtom::Byte(b'\t')),
+            Some(b'x') => {
+                if self.peek() == Some(b'{') {
+                    self.i += 1;
+                    let mut n = 0u32;
+                    while let Some(b) = self.peek() {
+                        if b == b'}' {
+                            self.i += 1;
+                            break;
+                        }
+                        n = n * 16 + hex_val(b).ok_or("bad hex")? as u32;
+                        self.i += 1;
+                    }
+                    let c = char::from_u32(n).ok_or("bad unicode escape")?;
+                    Ok(ClassAtom::Scalar(c))
+                } else {
+                    let a = self.bump().ok_or("bad hex")?;
+                    let b = self.bump().ok_or("bad hex")?;
+                    Ok(ClassAtom::Byte((hex_val(a).ok_or("bad hex")? << 4) | hex_val(b).ok_or("bad hex")?))
+                }
+            }
+            Some(b) if b.is_ascii_digit() && b != b'0' && self.pcre => {
+                Ok(ClassAtom::Prop {
+                    name: format!("backref:{}", b - b'0'),
+                    negated: false,
+                })
+            }
+            Some(b) => Ok(ClassAtom::Byte(b)),
+            None => Err("bad escape".into()),
+        }
+    }
+}
+
+fn posix_atom(name: &str, unicode: bool) -> ClassAtom {
+    match name {
+        "digit" => ClassAtom::Digit { unicode },
+        "word" => ClassAtom::Word { unicode },
+        "space" => ClassAtom::Space { unicode },
+        "alpha" => ClassAtom::Prop {
+            name: "Alphabetic".into(),
+            negated: false,
+        },
+        "alnum" => ClassAtom::Prop {
+            name: "Alnum".into(),
+            negated: false,
+        },
+        "upper" => ClassAtom::Prop {
+            name: "Lu".into(),
+            negated: false,
+        },
+        "lower" => ClassAtom::Prop {
+            name: "Ll".into(),
+            negated: false,
+        },
+        other => ClassAtom::Prop {
+            name: other.to_string(),
+            negated: false,
+        },
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn add_op(ops: &mut Vec<Op>, op: Op) -> Result<u32, String> {
+    if ops.len() >= MAX_PROG {
+        return Err("program too large".into());
+    }
+    let id = ops.len() as u32;
+    ops.push(op);
+    Ok(id)
+}
+
+fn compile_ast(ast: &Ast, next: u32, ops: &mut Vec<Op>) -> Result<u32, String> {
+    match ast {
+        Ast::Empty => Ok(next),
+        Ast::Class { atoms, negated } => add_op(
+            ops,
+            Op::Char {
+                atoms: atoms.clone(),
+                negated: *negated,
+                next,
+            },
+        ),
+        Ast::Start { abs } => add_op(ops, Op::AssertStart { abs: *abs, next }),
+        Ast::End { abs } => add_op(ops, Op::AssertEnd { abs: *abs, next }),
+        Ast::WordBound { neg, unicode } => add_op(
+            ops,
+            Op::WordBound {
+                neg: *neg,
+                unicode: *unicode,
+                next,
+            },
+        ),
+        Ast::Backref(slot) => add_op(ops, Op::Backref { slot: *slot, next }),
+        Ast::Concat(parts) => {
+            let mut cur = next;
+            for part in parts.iter().rev() {
+                cur = compile_ast(part, cur, ops)?;
+            }
+            Ok(cur)
+        }
+        Ast::Alt(arms) => {
+            if arms.is_empty() {
+                return Ok(next);
+            }
+            let mut cur = compile_ast(arms.last().unwrap(), next, ops)?;
+            for arm in arms.iter().rev().skip(1) {
+                let left = compile_ast(arm, next, ops)?;
+                cur = add_op(ops, Op::Split { a: left, b: cur })?;
+            }
+            Ok(cur)
+        }
+        Ast::Group { inner, capture, .. } => {
+            let mut cur = next;
+            if let Some(slot) = capture {
+                cur = add_op(
+                    ops,
+                    Op::Save {
+                        slot: slot * 2 + 1,
+                        next: cur,
+                    },
+                )?;
+            }
+            cur = compile_ast(inner, cur, ops)?;
+            if let Some(slot) = capture {
+                cur = add_op(
+                    ops,
+                    Op::Save {
+                        slot: slot * 2,
+                        next: cur,
+                    },
+                )?;
+            }
+            Ok(cur)
+        }
+        Ast::Repeat {
+            inner,
+            min,
+            max,
+            greedy,
+            possessive,
+        } => compile_repeat(inner, *min, *max, *greedy, *possessive, next, ops),
+        Ast::Look {
+            inner,
+            behind,
+            positive,
+        } => {
+            let mut sub = Vec::new();
+            let m = add_op(&mut sub, Op::Match)?;
+            let start = compile_ast(inner, m, &mut sub)?;
+            add_op(
+                ops,
+                Op::Look {
+                    prog: sub,
+                    start,
+                    behind: *behind,
+                    positive: *positive,
+                    next,
+                },
+            )
+        }
+    }
+}
+
+fn compile_repeat(
+    inner: &Ast,
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+    possessive: bool,
+    next: u32,
+    ops: &mut Vec<Op>,
+) -> Result<u32, String> {
+    let mut tail = match max {
+        None => {
+            let split_id = add_op(ops, Op::Jmp { next: 0 })?;
+            let body = compile_ast(inner, split_id, ops)?;
+            let (a, b) = if greedy || possessive {
+                (body, next)
+            } else {
+                (next, body)
+            };
+            ops[split_id as usize] = Op::Split { a, b };
+            split_id
+        }
+        Some(max) => {
+            let mut cur = next;
+            for _ in 0..(max.saturating_sub(min)) {
+                let body = compile_ast(inner, cur, ops)?;
+                let (a, b) = if greedy || possessive {
+                    (body, cur)
+                } else {
+                    (cur, body)
+                };
+                cur = add_op(ops, Op::Split { a, b })?;
+            }
+            cur
+        }
+    };
+    for _ in 0..min {
+        tail = compile_ast(inner, tail, ops)?;
+    }
+    Ok(tail)
+}
+
+fn class_matches(atoms: &[ClassAtom], negated: bool, hay: &[u8], at: usize, prog: &Program) -> Option<usize> {
+    if at >= hay.len() {
+        return None;
+    }
+    let (ch, width) = if let Some((c, w)) = decode_scalar(hay, at) {
+        (c, w)
+    } else {
+        (hay[at] as char, 1)
+    };
+    let mut hit = false;
+    for atom in atoms {
+        if atom_matches(atom, hay, at, ch, prog) {
+            hit = true;
+            break;
+        }
+    }
+    if negated {
+        hit = !hit;
+    }
+    if !hit {
+        return None;
+    }
+    let uses_scalar = atoms.iter().any(|a| {
+        matches!(
+            a,
+            ClassAtom::Scalar(_) | ClassAtom::Prop { .. } | ClassAtom::Any { .. } | ClassAtom::Digit { unicode: true } | ClassAtom::Word { unicode: true } | ClassAtom::Space { unicode: true }
+        )
+    });
+    Some(if uses_scalar { width } else { 1.min(width) })
+}
+
+fn atom_matches(atom: &ClassAtom, hay: &[u8], at: usize, ch: char, prog: &Program) -> bool {
+    match atom {
+        ClassAtom::Byte(b) => {
+            if prog.ignore_case && b.is_ascii_alphabetic() {
+                hay.get(at).map(|h| h.eq_ignore_ascii_case(b)).unwrap_or(false)
+                    || (prog.unicode && fold_eq(ch, *b as char))
+            } else {
+                hay.get(at) == Some(b)
+            }
+        }
+        ClassAtom::Range(a, b) => {
+            let v = hay.get(at).copied().unwrap_or(0);
+            if v >= *a && v <= *b {
+                true
+            } else if prog.ignore_case {
+                let lo = v.to_ascii_lowercase();
+                let hi = v.to_ascii_uppercase();
+                (lo >= *a && lo <= *b) || (hi >= *a && hi <= *b)
+            } else {
+                false
+            }
+        }
+        ClassAtom::Scalar(c) => {
+            if prog.ignore_case {
+                fold_eq(ch, *c)
+            } else {
+                ch == *c
+            }
+        }
+        ClassAtom::Prop { name, negated } => {
+            if let Some(rest) = name.strip_prefix("fold:") {
+                let target = rest.chars().next().unwrap_or('\0');
+                return fold_eq(ch, target);
+            }
+            if name == "notdigit" {
+                return !atom_matches(&ClassAtom::Digit { unicode: prog.unicode }, hay, at, ch, prog);
+            }
+            if name == "notword" {
+                return !is_word_char(ch, prog.unicode);
+            }
+            if name == "notspace" {
+                return !ch.is_whitespace();
+            }
+            if name == "wordboundary-as-class" {
+                return false;
+            }
+            let hit = property(name, ch);
+            if *negated {
+                !hit
+            } else {
+                hit
+            }
+        }
+        ClassAtom::Digit { unicode } => {
+            if *unicode {
+                ch.is_ascii_digit() || ch.is_numeric()
+            } else {
+                hay.get(at).map(|b| b.is_ascii_digit()).unwrap_or(false)
+            }
+        }
+        ClassAtom::Word { unicode } => is_word_char(ch, *unicode),
+        ClassAtom::Space { unicode } => {
+            if *unicode {
+                ch.is_whitespace()
+            } else {
+                matches!(hay.get(at), Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+            }
+        }
+        ClassAtom::Any { dotall } => *dotall || ch != '\n',
+    }
+}
+
+fn pike_find(prog: &Program, hay: &[u8], from: usize) -> Option<Span> {
+    let nslots = (prog.captures * 2) as usize;
+    let mut at = from;
+    loop {
+        if let Some(span) = pike_at(prog, hay, at, nslots) {
+            return Some(span);
+        }
+        if at >= hay.len() {
+            return None;
+        }
+        at += 1;
+    }
+}
+
+fn pike_at(prog: &Program, hay: &[u8], start: usize, nslots: usize) -> Option<Span> {
+    let mut clist: Vec<(u32, Vec<Option<usize>>)> = Vec::new();
+    let mut nlist: Vec<(u32, Vec<Option<usize>>)> = Vec::new();
+    let mut seen = vec![false; prog.ops.len()];
+    let mut slots = vec![None; nslots.max(2)];
+    slots[0] = Some(start);
+    add_thread(prog, hay, start, prog.start, &slots, &mut clist, &mut seen);
+    let mut best: Option<Span> = None;
+    let mut pos = start;
+    loop {
+        seen.fill(false);
+        nlist.clear();
+        for (pc, caps) in clist.drain(..) {
+            match &prog.ops[pc as usize] {
+                Op::Match => {
+                    let mut caps = caps;
+                    if caps.len() > 1 {
+                        caps[1] = Some(pos);
+                    }
+                    best = Some(span_from(&caps, start, pos));
+                }
+                Op::Char { atoms, negated, next } => {
+                    if let Some(w) = class_matches(atoms, *negated, hay, pos, prog) {
+                        let mut caps = caps;
+                        let _ = w;
+                        add_thread(prog, hay, pos + class_width(atoms, *negated, hay, pos, prog), *next, &caps, &mut nlist, &mut seen);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pos >= hay.len() {
+            break;
+        }
+        if nlist.is_empty() && best.is_some() {
+            break;
+        }
+        let w = decode_scalar(hay, pos).map(|(_, w)| w).unwrap_or(1);
+        pos += w.max(1);
+        std::mem::swap(&mut clist, &mut nlist);
+        if !prog.ops.is_empty() && best.is_none() {
+            add_thread(prog, hay, pos, prog.start, &{
+                let mut s = vec![None; nslots.max(2)];
+                s[0] = Some(pos);
+                s
+            }, &mut clist, &mut {
+                let mut seen = vec![false; prog.ops.len()];
+                seen
+            });
+        } else if best.is_none() {
+            add_thread(prog, hay, pos, prog.start, &{
+                let mut s = vec![None; nslots.max(2)];
+                s[0] = Some(pos);
+                s
+            }, &mut clist, &mut vec![false; prog.ops.len()]);
+        }
+        if clist.is_empty() && best.is_some() {
+            break;
+        }
+        if clist.is_empty() && pos > hay.len() {
+            break;
+        }
+    }
+    best
+}
+
+fn class_width(atoms: &[ClassAtom], negated: bool, hay: &[u8], pos: usize, prog: &Program) -> usize {
+    class_matches(atoms, negated, hay, pos, prog).unwrap_or(1)
+}
+
+fn add_thread(
+    prog: &Program,
+    hay: &[u8],
+    pos: usize,
+    pc: u32,
+    caps: &[Option<usize>],
+    list: &mut Vec<(u32, Vec<Option<usize>>)>,
+    seen: &mut [bool],
+) {
+    if pc as usize >= prog.ops.len() || seen[pc as usize] {
+        return;
+    }
+    seen[pc as usize] = true;
+    match &prog.ops[pc as usize] {
+        Op::Jmp { next } => add_thread(prog, hay, pos, *next, caps, list, seen),
+        Op::Split { a, b } => {
+            add_thread(prog, hay, pos, *a, caps, list, seen);
+            add_thread(prog, hay, pos, *b, caps, list, seen);
+        }
+        Op::Save { slot, next } => {
+            let mut caps = caps.to_vec();
+            if (*slot as usize) < caps.len() {
+                caps[*slot as usize] = Some(pos);
+            }
+            add_thread(prog, hay, pos, *next, &caps, list, seen);
+        }
+        Op::AssertStart { abs, next } => {
+            let ok = if *abs {
+                pos == 0
+            } else {
+                pos == 0 || hay.get(pos.wrapping_sub(1)) == Some(&b'\n')
+            };
+            if ok {
+                add_thread(prog, hay, pos, *next, caps, list, seen);
+            }
+        }
+        Op::AssertEnd { abs, next } => {
+            let ok = if *abs {
+                pos == hay.len()
+            } else {
+                pos == hay.len() || hay.get(pos) == Some(&b'\n')
+            };
+            if ok {
+                add_thread(prog, hay, pos, *next, caps, list, seen);
+            }
+        }
+        Op::WordBound { neg, unicode, next } => {
+            let before = prev_char(hay, pos).map(|c| is_word_char(c, *unicode)).unwrap_or(false);
+            let after = decode_scalar(hay, pos)
+                .map(|(c, _)| is_word_char(c, *unicode))
+                .unwrap_or(false);
+            if (before != after) != *neg {
+                add_thread(prog, hay, pos, *next, caps, list, seen);
+            }
+        }
+        Op::Look {
+            prog: sub,
+            start,
+            behind,
+            positive,
+            next,
+        } => {
+            let hit = look_matches(prog, sub, *start, hay, pos, *behind);
+            if hit == *positive {
+                add_thread(prog, hay, pos, *next, caps, list, seen);
+            }
+        }
+        Op::Backref { slot, next } => {
+            if let Some((s, e)) = capture_range(caps, *slot) {
+                let needle = &hay[s..e];
+                if hay.get(pos..pos + needle.len()) == Some(needle) {
+                    // Backref consumes in the Char-like step; treat as epsilon then skip in a dedicated path.
+                    let _ = next;
+                }
+            }
+            list.push((pc, caps.to_vec()));
+        }
+        Op::Char { .. } | Op::Match => list.push((pc, caps.to_vec())),
+    }
+}
+
+fn capture_range(caps: &[Option<usize>], slot: u32) -> Option<(usize, usize)> {
+    let s = caps.get((slot * 2) as usize).copied().flatten()?;
+    let e = caps.get((slot * 2 + 1) as usize).copied().flatten()?;
+    Some((s, e))
+}
+
+fn prev_char(hay: &[u8], pos: usize) -> Option<char> {
+    if pos == 0 {
+        return None;
+    }
+    let mut i = pos - 1;
+    while i > 0 && hay[i] & 0b1100_0000 == 0b1000_0000 {
+        i -= 1;
+    }
+    decode_scalar(hay, i).map(|(c, _)| c)
+}
+
+fn look_matches(prog: &Program, sub: &[Op], start: u32, hay: &[u8], pos: usize, behind: bool) -> bool {
+    if behind {
+        let mut i = pos;
+        loop {
+            let slice_start = i;
+            if pcre_run_ops(prog, sub, start, hay, slice_start, pos).is_some() {
+                return true;
+            }
+            if i == 0 {
+                return false;
+            }
+            i -= 1;
+            if pos - i > 64 {
+                return false;
+            }
+        }
+    } else {
+        pcre_run_ops(prog, sub, start, hay, pos, hay.len()).is_some()
+    }
+}
+
+fn span_from(caps: &[Option<usize>], start: usize, end: usize) -> Span {
+    let mut groups = Vec::new();
+    let n = caps.len() / 2;
+    for i in 0..n {
+        match (caps.get(i * 2).copied().flatten(), caps.get(i * 2 + 1).copied().flatten()) {
+            (Some(s), Some(e)) => groups.push(Some((s, e))),
+            _ => groups.push(None),
+        }
+    }
+    if groups.is_empty() {
+        groups.push(Some((start, end)));
+    } else {
+        groups[0] = Some((start, end));
+    }
+    Span {
+        start,
+        end,
+        caps: groups,
+    }
+}
+
+fn pcre_find(prog: &Program, hay: &[u8], from: usize) -> Option<Span> {
+    let mut at = from;
+    loop {
+        if let Some(end) = pcre_run(prog, hay, at) {
+            let mut caps = vec![None; (prog.captures * 2) as usize];
+            if caps.len() >= 2 {
+                caps[0] = Some(at);
+                caps[1] = Some(end);
+            }
+            return Some(span_from(&caps, at, end));
+        }
+        if at >= hay.len() {
+            return None;
+        }
+        at += 1;
+    }
+}
+
+fn pcre_run(prog: &Program, hay: &[u8], start: usize) -> Option<usize> {
+    pcre_run_ops(prog, &prog.ops, prog.start, hay, start, hay.len())
+}
+
+fn pcre_run_ops(
+    prog: &Program,
+    ops: &[Op],
+    start: u32,
+    hay: &[u8],
+    pos: usize,
+    limit: usize,
+) -> Option<usize> {
+    let mut steps = 0u32;
+    let mut caps = vec![None; (prog.captures * 2).max(2) as usize];
+    pcre_exec(prog, ops, start, hay, pos, limit, &mut caps, &mut steps)
+}
+
+fn pcre_exec(
+    prog: &Program,
+    ops: &[Op],
+    pc: u32,
+    hay: &[u8],
+    pos: usize,
+    limit: usize,
+    caps: &mut [Option<usize>],
+    steps: &mut u32,
+) -> Option<usize> {
+    *steps += 1;
+    if *steps > PCRE_STEP_BUDGET {
+        return None;
+    }
+    if pc as usize >= ops.len() {
+        return None;
+    }
+    match &ops[pc as usize] {
+        Op::Match => Some(pos),
+        Op::Jmp { next } => pcre_exec(prog, ops, *next, hay, pos, limit, caps, steps),
+        Op::Split { a, b } => pcre_exec(prog, ops, *a, hay, pos, limit, caps, steps)
+            .or_else(|| pcre_exec(prog, ops, *b, hay, pos, limit, caps, steps)),
+        Op::Save { slot, next } => {
+            let old = if (*slot as usize) < caps.len() {
+                let o = caps[*slot as usize];
+                caps[*slot as usize] = Some(pos);
+                o
+            } else {
+                None
+            };
+            let got = pcre_exec(prog, ops, *next, hay, pos, limit, caps, steps);
+            if got.is_none() && (*slot as usize) < caps.len() {
+                caps[*slot as usize] = old;
+            }
+            got
+        }
+        Op::AssertStart { abs, next } => {
+            let ok = if *abs {
+                pos == 0
+            } else {
+                pos == 0 || hay.get(pos.wrapping_sub(1)) == Some(&b'\n')
+            };
+            if ok {
+                pcre_exec(prog, ops, *next, hay, pos, limit, caps, steps)
+            } else {
+                None
+            }
+        }
+        Op::AssertEnd { abs, next } => {
+            let ok = if *abs {
+                pos == hay.len() || pos == limit
+            } else {
+                pos == hay.len() || hay.get(pos) == Some(&b'\n')
+            };
+            if ok {
+                pcre_exec(prog, ops, *next, hay, pos, limit, caps, steps)
+            } else {
+                None
+            }
+        }
+        Op::WordBound { neg, unicode, next } => {
+            let before = prev_char(hay, pos).map(|c| is_word_char(c, *unicode)).unwrap_or(false);
+            let after = decode_scalar(hay, pos)
+                .map(|(c, _)| is_word_char(c, *unicode))
+                .unwrap_or(false);
+            if (before != after) != *neg {
+                pcre_exec(prog, ops, *next, hay, pos, limit, caps, steps)
+            } else {
+                None
+            }
+        }
+        Op::Char { atoms, negated, next } => {
+            if pos >= limit {
+                return None;
+            }
+            let w = class_matches(atoms, *negated, hay, pos, prog)?;
+            pcre_exec(prog, ops, *next, hay, pos + w, limit, caps, steps)
+        }
+        Op::Look {
+            prog: sub,
+            start,
+            behind,
+            positive,
+            next,
+        } => {
+            let hit = look_matches(prog, sub, *start, hay, pos, *behind);
+            if hit == *positive {
+                pcre_exec(prog, ops, *next, hay, pos, limit, caps, steps)
+            } else {
+                None
+            }
+        }
+        Op::Backref { slot, next } => {
+            let (s, e) = capture_range(caps, *slot)?;
+            let needle = hay.get(s..e)?;
+            if hay.get(pos..pos + needle.len()) == Some(needle) {
+                pcre_exec(prog, ops, *next, hay, pos + needle.len(), limit, caps, steps)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn expand_replace(repl: &str, hay: &[u8], span: &Span, names: &[(String, u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let b = repl.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'$' && i + 1 < b.len() {
+            if b[i + 1] == b'$' {
+                out.push(b'$');
+                i += 2;
+                continue;
+            }
+            if b[i + 1] == b'{' {
+                if let Some(end) = b[i + 2..].iter().position(|&c| c == b'}') {
+                    let name = std::str::from_utf8(&b[i + 2..i + 2 + end]).unwrap_or("");
+                    if let Ok(n) = name.parse::<u32>() {
+                        push_cap(&mut out, hay, span, n);
+                    } else if let Some((_, id)) = names.iter().find(|(n, _)| n == name) {
+                        push_cap(&mut out, hay, span, *id);
+                    }
+                    i += 3 + end;
+                    continue;
+                }
+            }
+            if b[i + 1].is_ascii_digit() {
+                let mut n = 0u32;
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    n = n * 10 + (b[j] - b'0') as u32;
+                    j += 1;
+                }
+                push_cap(&mut out, hay, span, n);
+                i = j;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn push_cap(out: &mut Vec<u8>, hay: &[u8], span: &Span, n: u32) {
+    if n == 0 {
+        out.extend_from_slice(&hay[span.start..span.end]);
+        return;
+    }
+    if let Some(Some((s, e))) = span.caps.get(n as usize) {
+        if *e <= hay.len() && s <= e {
+            out.extend_from_slice(&hay[*s..*e]);
+        }
+    }
+}

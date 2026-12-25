@@ -20,22 +20,29 @@ pub struct SearchPath {
 pub struct GlobFilter {
     pub negated: bool,
     pub pattern: String,
+    pub case_insensitive: bool,
 }
 
 impl GlobFilter {
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str, case_insensitive: bool) -> Self {
         if let Some(rest) = raw.strip_prefix('!') {
             Self {
                 negated: true,
                 pattern: rest.to_string(),
+                case_insensitive,
             }
         } else {
             Self {
                 negated: false,
                 pattern: raw.to_string(),
+                case_insensitive,
             }
         }
     }
+}
+
+pub fn glob_match_pub(pattern: &str, path: &str) -> bool {
+    glob_match(pattern, path)
 }
 
 pub fn collect_files(paths: &[String], cli: &Cli) -> Result<Vec<SearchPath>, String> {
@@ -53,16 +60,48 @@ pub fn collect_files(paths: &[String], cli: &Cli) -> Result<Vec<SearchPath>, Str
         } else if meta.is_dir() {
             // `--sort path` is DFS with each directory listing sorted by file name,
             // matching `rg --sort path`. A parallel collect would scramble that order.
-            if cli.threads > 1 && cli.sort != SortMode::Path {
-                walk_dir_parallel(path, &display_path(raw), cli, &mut files)?;
+            if cli.threads > 1 && !cli.sort.is_path() && !cli.sort.is_time() {
+                walk_dir_parallel(path, &display_path(raw), cli, 0, &mut files)?;
             } else {
-                walk_dir(path, &display_path(raw), cli, &mut files)?;
+                walk_dir(path, &display_path(raw), cli, 0, &mut files)?;
             }
         } else {
             return Err(format!("{raw}: not a file or directory"));
         }
     }
+    if cli.sort.is_time() {
+        sort_by_time(&mut files, cli.sort);
+    } else if cli.sort == SortMode::PathRev {
+        files.sort_by(|a, b| b.display.cmp(&a.display));
+    }
     Ok(files)
+}
+
+fn sort_by_time(files: &mut [SearchPath], sort: SortMode) {
+    files.sort_by(|a, b| {
+        let ta = file_time(&a.fs_path, sort);
+        let tb = file_time(&b.fs_path, sort);
+        let ord = ta.cmp(&tb).then_with(|| a.display.cmp(&b.display));
+        if sort.reverse() {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+fn file_time(path: &Path, sort: SortMode) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    let t = match sort {
+        SortMode::Accessed | SortMode::AccessedRev => meta.accessed().ok(),
+        SortMode::Created | SortMode::CreatedRev => meta.created().ok(),
+        _ => meta.modified().ok(),
+    };
+    t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn child_display(display: &str, name: &str) -> String {
@@ -89,6 +128,10 @@ pub struct ListedEntry {
 }
 
 pub fn list_dir_sorted(dir: &Path, cli: &Cli) -> Result<Vec<ListedEntry>, String> {
+    list_dir_sorted_at(dir, cli, 0)
+}
+
+pub fn list_dir_sorted_at(dir: &Path, cli: &Cli, depth: usize) -> Result<Vec<ListedEntry>, String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
     children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
@@ -98,22 +141,58 @@ pub fn list_dir_sorted(dir: &Path, cli: &Cli) -> Result<Vec<ListedEntry>, String
         let ty = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
-        if skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+        let (is_dir, is_file) = entry_kind(&entry, ty, cli);
+        if skip_walk_entry(dir, &name, is_dir, cli) {
+            continue;
+        }
+        if is_dir && cli.max_depth.map(|m| depth >= m).unwrap_or(false) {
+            continue;
+        }
+        if is_dir && cli.one_file_system && crosses_fs(dir, &entry.path()) {
             continue;
         }
         out.push(ListedEntry {
             name,
-            is_dir: ty.is_dir(),
-            is_file: ty.is_file(),
+            is_dir,
+            is_file,
         });
     }
     Ok(out)
+}
+
+fn entry_kind(entry: &fs::DirEntry, ty: fs::FileType, cli: &Cli) -> (bool, bool) {
+    if cli.follow {
+        let path = entry.path();
+        (path.is_dir(), path.is_file())
+    } else {
+        (ty.is_dir(), ty.is_file())
+    }
+}
+
+fn crosses_fs(parent: &Path, child: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(a) = fs::metadata(parent) else {
+            return false;
+        };
+        let Ok(b) = fs::metadata(child) else {
+            return false;
+        };
+        a.dev() != b.dev()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, child);
+        false
+    }
 }
 
 fn walk_dir_parallel(
     dir: &Path,
     display: &str,
     cli: &Cli,
+    depth: usize,
     out: &mut Vec<SearchPath>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -125,13 +204,19 @@ fn walk_dir_parallel(
         let ty = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        if skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+        let (is_dir, is_file) = entry_kind(&entry, ty, cli);
+        if skip_walk_entry(dir, &name, is_dir, cli) {
             continue;
         }
         let child_display = child_display(display, &name_str);
-        if ty.is_dir() {
-            dirs.push((path, child_display));
-        } else if ty.is_file() && file_allowed(&path, &child_display, cli) {
+        if is_dir {
+            if cli.one_file_system && crosses_fs(dir, &path) {
+                continue;
+            }
+            if cli.max_depth.map(|m| depth < m).unwrap_or(true) {
+                dirs.push((path, child_display));
+            }
+        } else if is_file && file_allowed(&path, &child_display, cli) {
             out.push(SearchPath {
                 fs_path: path,
                 display: child_display,
@@ -160,7 +245,7 @@ fn walk_dir_parallel(
                         break;
                     }
                     let mut local = Vec::new();
-                    let _ = walk_dir(&dirs[i].0, &dirs[i].1, &cli, &mut local);
+                    let _ = walk_dir(&dirs[i].0, &dirs[i].1, &cli, depth + 1, &mut local);
                     chunks[slot].lock().unwrap().extend(local);
                 }
             });
@@ -172,11 +257,20 @@ fn walk_dir_parallel(
     Ok(())
 }
 
-fn walk_dir(dir: &Path, display: &str, cli: &Cli, out: &mut Vec<SearchPath>) -> Result<(), String> {
+fn walk_dir(
+    dir: &Path,
+    display: &str,
+    cli: &Cli,
+    depth: usize,
+    out: &mut Vec<SearchPath>,
+) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-    if cli.sort == SortMode::Path {
+    if cli.sort.is_path() {
         children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        if cli.sort.reverse() {
+            children.reverse();
+        }
     }
     for entry in children {
         let name = entry.file_name();
@@ -185,13 +279,19 @@ fn walk_dir(dir: &Path, display: &str, cli: &Cli, out: &mut Vec<SearchPath>) -> 
         let ty = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        if skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+        let (is_dir, is_file) = entry_kind(&entry, ty, cli);
+        if skip_walk_entry(dir, &name, is_dir, cli) {
             continue;
         }
         let child_display = child_display(display, &name_str);
-        if ty.is_dir() {
-            walk_dir(&path, &child_display, cli, out)?;
-        } else if ty.is_file() && file_allowed(&path, &child_display, cli) {
+        if is_dir {
+            if cli.one_file_system && crosses_fs(dir, &path) {
+                continue;
+            }
+            if cli.max_depth.map(|m| depth < m).unwrap_or(true) {
+                walk_dir(&path, &child_display, cli, depth + 1, out)?;
+            }
+        } else if is_file && file_allowed(&path, &child_display, cli) {
             out.push(SearchPath {
                 fs_path: path,
                 display: child_display,
@@ -202,7 +302,14 @@ fn walk_dir(dir: &Path, display: &str, cli: &Cli, out: &mut Vec<SearchPath>) -> 
 }
 
 pub fn file_allowed(path: &Path, display: &str, cli: &Cli) -> bool {
-    if !cli.types.is_empty() && !type_matches(path, &cli.types) {
+    if let Some(max) = cli.max_filesize {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.len() > max {
+                return false;
+            }
+        }
+    }
+    if !cli.type_table.matches(path, &cli.types, &cli.types_not) {
         return false;
     }
     glob_allows(display, &cli.globs)
@@ -214,7 +321,12 @@ fn glob_allows(display: &str, globs: &[GlobFilter]) -> bool {
     }
     let mut included = globs.iter().all(|g| g.negated);
     for g in globs {
-        if glob_match(&g.pattern, display) {
+        let hit = if g.case_insensitive {
+            glob_match(&g.pattern.to_ascii_lowercase(), &display.to_ascii_lowercase())
+        } else {
+            glob_match(&g.pattern, display)
+        };
+        if hit {
             included = !g.negated;
         }
     }
@@ -266,27 +378,48 @@ fn glob_inner(pat: &[u8], text: &[u8]) -> bool {
     if text.is_empty() {
         return false;
     }
+    if pat[0] == b'[' {
+        if let Some((ok, next)) = glob_class(pat, text[0]) {
+            return ok && glob_inner(&pat[next..], &text[1..]);
+        }
+    }
     if pat[0] == b'?' {
         return text[0] != b'/' && glob_inner(&pat[1..], &text[1..]);
     }
     pat[0] == text[0] && glob_inner(&pat[1..], &text[1..])
 }
 
-fn type_matches(path: &Path, types: &[String]) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    types.iter().any(|t| match t.as_str() {
-        "blood" => ext == "blood",
-        "md" | "markdown" => ext == "md" || ext == "markdown",
-        "txt" => ext == "txt",
-        "json" => ext == "json",
-        "log" => ext == "log",
-        "rust" | "rs" => ext == "rs",
-        other => ext == other,
-    })
+fn glob_class(pat: &[u8], ch: u8) -> Option<(bool, usize)> {
+    if pat.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut negated = false;
+    if i < pat.len() && (pat[i] == b'!' || pat[i] == b'^') {
+        negated = true;
+        i += 1;
+    }
+    let mut matched = false;
+    let mut any = false;
+    while i < pat.len() && pat[i] != b']' {
+        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
+            if ch >= pat[i] && ch <= pat[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if pat[i] == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+        any = true;
+    }
+    if i < pat.len() && pat[i] == b']' && any {
+        Some((if negated { !matched } else { matched }, i + 1))
+    } else {
+        None
+    }
 }
 
 pub fn display_path(raw: &str) -> String {

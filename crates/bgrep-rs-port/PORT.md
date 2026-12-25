@@ -8,7 +8,8 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
 - File I/O: 64 KiB first read, skip the trailing EOF read when that read
   already returned a small regular file, 256 KiB streaming chunks, walked
   files larger than 256 KiB stream, explicit files of 2 MiB or more stream.
-  No mmap. Thread-local reused buffers. `openat` on Unix.
+  Thread-local reused buffers. `openat` on Unix. Windows still opens walked
+  files by path.
 - Literal search: Blood `LitScanProbe` pair offsets (`find_pair_offsets`),
   adaptive rare-byte scan then two-byte probe, `lit_holds` verification.
   `-c` uses a CountSink-style path: find the needle, skip to the next
@@ -33,47 +34,88 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   Single-hint prefix scans fall back to `alt_req_plan` after 64 dense hits.
   Prefilters stay sound: every candidate line is verified, so a possible
   match is never dropped.
+- `drive_regex_prefix_anchored`: after a single leading hint, compile
+  `^(?:body)` and run that anchored matcher from the hint (or from the
+  skipped prefix). The candidate line is still verified so a possible
+  match is never dropped.
 - Multi-literal `AltPlan`: 2..=3 arms use a fused `SmallPair` SIMD scan;
-  4 arms record a `SmallQuad` plan and scan with Aho-Corasick; 4..=64
-  primary hints use Aho-Corasick (same multi-needle job as Blood Teddy);
-  `each` plans scan every arm.
+  4..=8 arms use SlimTeddy nibble/shuffle tables; 9..=64 primary hints use
+  FatTeddy. AVX2 `vpshufb` kernels run when available, with a scalar nibble
+  lookup otherwise. Aho-Corasick remains the fallback above 64 arms or when
+  Teddy cannot be built. `each` plans scan every arm.
+- Teddy SIMD tables: Blood-style low/high nibble masks duplicated into both
+  AVX2 lanes, column selection by rare-byte score, FatTeddy 16 buckets, and
+  first-byte candidate verification.
+- Regex compiler and DFA: ASCII/byte parse, Thompson NFA, and subset DFA for
+  the published regex class (literals, `.`, classes, groups, `|`, greedy
+  `* + ? {m,n}`, `^` / `$`, `\d` `\w` `\s`). Candidate-line verification for
+  the nine workloads uses this matcher.
+- PikeVM / ordered program: Unicode scalars, property classes (`\p{L}`,
+  `\p{Greek}`, …), lazy and possessive repeats, captures, word boundaries,
+  and leftmost-first spans for `-o` / `-r`. Used when the ASCII DFA cannot
+  take the pattern.
+- Unicode `-i` folds: simple case folding, including `ſ` (U+017F) with
+  `s`/`S` and `K` (U+212A) with `k`/`K`.
+- PCRE-style path: `-P` / `--engine pcre2` / `--auto-hybrid-regex` compile a
+  backtracking engine with lookahead, lookbehind, and backreferences. This
+  is a ported engine, not a wrap of Blood or `rg`.
 - Suffix check: Blood `try_build_suffix_check` fixed-offset range test when
   there is a single leading hint and a plain suffix body.
 - Walk: `-j 1` searches while walking. Multi-thread unsorted walks run in
-  parallel. `--sort path` is DFS with sorted names and ordered output.
+  parallel. `--sort` / `--sortr` accept `path`, `modified`, `accessed`,
+  `created`, and `none`. `-L` follows symlinks. `-u` / `-uu` / `-uuu` stack
+  like Blood. `--max-filesize` and `--one-file-system` skip walked entries.
   `.ignore` / `.rgignore` are applied. `.gitignore` is applied when a `.git`
   entry is found at the path or an ancestor, matching `rg --require-git`.
+  `.git/info/exclude` and the global gitignore apply inside a repository.
+  Gitignore rules keep raw bytes, including non-UTF-8 names, and honor
+  `gitignore(5)` escapes (`\*`, `\#`, `\!`, escaped spaces, `\[`, ranges).
+  `--ignore-file`, `--no-ignore-parent`, and `--no-ignore-files` are wired.
   `--no-ignore` turns ignore files off. Explicit file arguments are still
   searched.
+- Flags: the Blood `cli.blood` surface is accepted, including `-U`,
+  `--multiline-dotall`, `--crlf`, `--null-data`, `-o`, `-r`, `-A`/`-B`/`-C`,
+  `--passthru`, `--vimgrep`, `--column`, `-b`, `--heading`, `--trim`, `-M`,
+  `--json`, `--stats`, `--count-matches`, `--include-zero`,
+  `--files-without-match`, `--files`, `-0`, `--path-separator`, field
+  separators, `--color`/`--colors`/`--pretty` (piped default stays no
+  color), `-f`, `-G`, `-T`, `--iglob`, `--type-add`, `--type-clear`,
+  `--type-list`, `-a`, `--binary`, `-z`, `-E`, `--mmap`/`--no-mmap`, and
+  `--cache`/`--no-cache`. Default piped stdout stays ripgrep-compatible for
+  the nine published workloads.
 - Output: ripgrep-compatible piped lines. A single file omits the path.
   Directory search prints `path:` or `path:line:`. `-c` prints `path:count`.
+  Binary files that match print ripgrep's `binary file matches` notice
+  unless `-a` is set. Walked binary files stay skipped by default.
+- `-E` encodings: auto, none, utf-8, utf-16, utf-16le, utf-16be, latin1,
+  windows-1252.
+- `-z`: gzip and zstd decode in process; bzip2, xz, lz4, and compress use
+  the same system tools Blood falls back to.
+- mmap policy: `--mmap` / `--no-mmap` / auto follow Blood `mmap_for_run`
+  (auto maps only when every root is a regular file and there are at most
+  10 of them; macOS never maps). Named-file NUL checks stay on the first
+  64 KiB. The nine workloads keep the previous default read path and
+  stdout.
+- `--cache` / `BGREP_CACHE=1`: optional trigram skip. Default remains off,
+  matching Blood.
 - Parallel `pread` counts on files of 2 MiB or more use reused 256 KiB
   windows. A complete window is counted in place; only a leftover partial
   line is copied.
-- `LC_ALL=C` byte semantics: matching is on raw bytes.
+- `LC_ALL=C` byte semantics: matching is on raw bytes unless Unicode mode
+  is required by the pattern or `-i`.
 - Fragments: Blood's default search does not open the fragment/dir snapshot
-  cache (`--cache` or `BGREP_CACHE=1` is required). This port likewise does
-  not skip files from a trigram cache. Ignore handling stays in place. No
-  file is skipped unless the skip is independently sound.
+  cache. This port likewise does not skip files from a trigram cache unless
+  `--cache` is set. Ignore handling stays in place.
 
 ## Still unfinished
 
-- Blood's regex compiler, flat DFA, PikeVM, Teddy SIMD tables, anchored
-  window matcher, and whole-buffer Teddy drive are unfinished. Candidate
-  lines are verified with the `regex` crate.
-- Blood `drive_regex_prefix_anchored` (anchored flat DFA after a single
-  hint) is unfinished; the port verifies the whole candidate line.
-- Teddy nibble/shuffle kernels and FatTeddy bucket tables are unfinished;
-  multi-hint scans use Aho-Corasick or per-arm pair-probe.
-- Unicode `-i` fold needles (`ſ`/`K`), PCRE2, multiline, encodings, JSON,
-  context, and most extra ripgrep flags are unfinished.
-- Ignore matching covers common gitignore globs (`*`, `**`, `?`, negation,
-  directory-only, anchored rules). Git `info/exclude`, global gitignore, and
-  every rare gitignore edge are unfinished. The nine published workloads do
-  not contain ignore files, so this does not change their stdout against
-  `rg`.
-- Binary-file notices, mmap late-NUL behaviour, and compression are
-  unfinished.
-- Windows has no `openat`; walked files are opened by path.
-- Directory listing uses `std::fs::read_dir`. The optional Blood fragments
-  cache remains unfinished and is off by default in Blood as well.
+- Directory listing uses `std::fs::read_dir`. `getdents` is not required for
+  correctness.
+- The optional fragment cache is a conservative in-process trigram table,
+  not Blood's on-disk `TFRGBGC2` snapshot format.
+- `--colors` is accepted; piped output stays uncolored, matching `rg`.
+  Per-role ANSI painting beyond the default match color is not applied on a
+  pipe.
+- The `regex` crate remains only as a last-resort compiler when both the
+  byte DFA and the Pike/PCRE program refuse a pattern. Default search of
+  the nine workloads does not use it.

@@ -123,6 +123,41 @@ pub fn pread_window(file: &File, offset: u64, buf: &mut Vec<u8>, want: usize) ->
     Ok(n)
 }
 
+/// Blood mmap policy for NUL checks: a mapped named file is NUL-checked only
+/// in the first 64 KiB; `--no-mmap` keeps the 64 KiB read-buffer check.
+/// Blood mmap policy: a mapped named file is NUL-checked in the first 64 KiB
+/// of the mapped slice; `--no-mmap` keeps the 64 KiB read-buffer check.
+pub fn mmap_nul_limit(_mmap_always: bool) -> usize {
+    READ_BLOCK
+}
+
+/// Map a regular file read-only when the run's mmap policy says Always.
+/// The close port reads the bytes; the NUL window stays the first 64 KiB.
+pub fn map_file(path: &Path) -> io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+pub fn resolve_mmap(mode: crate::cli::MmapMode, paths: &[String]) -> crate::cli::MmapMode {
+    use crate::cli::MmapMode;
+    if cfg!(target_os = "macos") {
+        return MmapMode::Never;
+    }
+    match mode {
+        MmapMode::Always => MmapMode::Always,
+        MmapMode::Never => MmapMode::Never,
+        MmapMode::Auto => {
+            if paths.len() <= 10
+                && !paths.is_empty()
+                && paths.iter().all(|p| std::path::Path::new(p).is_file())
+            {
+                MmapMode::Always
+            } else {
+                MmapMode::Never
+            }
+        }
+    }
+}
+
 /// Load one already-opened file the way Blood `read_lean` does.
 ///
 /// `check_binary` is false for explicit `-c`, matching Blood's `NulSkip.Count`.

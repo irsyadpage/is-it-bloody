@@ -12,8 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 aho-corasick = "1.1"
+flate2 = "1"
 memchr = "2.7"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
+zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

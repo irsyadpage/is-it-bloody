@@ -4,6 +4,7 @@
 use aho_corasick::AhoCorasick;
 
 use crate::freq::byte_freq;
+use crate::teddy::Teddy;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +38,7 @@ pub struct AltPlan {
     #[allow(dead_code)]
     pub small_quad: Option<SmallQuad>,
     ac: Option<AhoCorasick>,
+    teddy: Option<Teddy>,
 }
 
 impl AltPlan {
@@ -69,6 +71,11 @@ impl AltPlan {
         } else {
             None
         };
+        let teddy = if small_pair.is_none() && non_empty >= 4 && non_empty <= 64 && min_len >= 1 {
+            Teddy::build(&needles)
+        } else {
+            None
+        };
         Self {
             needles,
             min_len,
@@ -76,6 +83,7 @@ impl AltPlan {
             small_pair,
             small_quad,
             ac,
+            teddy,
         }
     }
 
@@ -89,6 +97,9 @@ impl AltPlan {
         }
         if let Some(sp) = self.small_pair {
             return self.find_small_pair(data, from, sp);
+        }
+        if let Some(teddy) = self.teddy.as_ref() {
+            return teddy.find_at(data, from);
         }
         if let Some(ac) = self.ac.as_ref() {
             return ac.find(&data[from..]).map(|m| (from + m.start(), from + m.end()));
@@ -149,6 +160,10 @@ impl AltPlan {
         best
     }
 
+    #[allow(dead_code)]
+    pub fn uses_teddy(&self) -> bool {
+        self.teddy.is_some()
+    }
 }
 
 fn best_small_pair(needles: &[Vec<u8>], min_len: usize, non_empty: usize) -> Option<SmallPair> {

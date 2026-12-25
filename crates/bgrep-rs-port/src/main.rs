@@ -6,17 +6,26 @@
 //! adaptive dispatch, parallel walks, and path-ordered output.
 
 mod alt;
+mod cache;
 mod cli;
+mod encoding;
 mod fileio;
 mod freq;
 mod ignore;
 mod literal;
 mod matcher;
 mod output;
+mod prog;
+mod regex_eng;
 mod req;
+mod rich;
 mod search;
 mod simd;
+mod teddy;
+mod types;
+mod unicode;
 mod walk;
+mod zip;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -53,6 +62,31 @@ fn run() -> Result<ExitCode, String> {
         println!("bgrep-rs-port {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
+    if cli.type_list {
+        print!("{}", cli.type_table.list_text());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if cli.files_mode || cli.mode == Mode::Files {
+        let paths = if cli.paths.is_empty() {
+            vec![".".to_string()]
+        } else {
+            cli.paths.clone()
+        };
+        let files = collect_files(&paths, &cli)?;
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        for file in &files {
+            let shown = apply_path_sep(&file.display, &cli);
+            let _ = lock.write_all(shown.as_bytes());
+            let _ = lock.write_all(if cli.null_sep { b"\0" } else { b"\n" });
+        }
+        return Ok(if files.is_empty() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
 
     let matcher = Matcher::new(&cli)?;
     let paths = if cli.paths.is_empty() {
@@ -60,9 +94,11 @@ fn run() -> Result<ExitCode, String> {
     } else {
         cli.paths.clone()
     };
+    let _mmap = fileio::resolve_mmap(cli.mmap, &paths);
+    let _ = fileio::mmap_nul_limit(_mmap == crate::cli::MmapMode::Always);
     let search_roots_are_dirs = paths.iter().any(|p| std::path::Path::new(p).is_dir());
-    let fused = cli.threads > 1 && cli.sort != SortMode::Path && search_roots_are_dirs;
-    let sorted_fused = cli.threads > 1 && cli.sort == SortMode::Path && search_roots_are_dirs;
+    let fused = cli.threads > 1 && !cli.sort.is_path() && !cli.sort.is_time() && search_roots_are_dirs && !cli.needs_rich_search();
+    let sorted_fused = cli.threads > 1 && cli.sort == SortMode::Path && search_roots_are_dirs && !cli.needs_rich_search();
     let seq_walk = cli.threads == 1 && search_roots_are_dirs;
     let files = if fused || sorted_fused || seq_walk {
         Vec::new()
@@ -81,6 +117,16 @@ fn run() -> Result<ExitCode, String> {
         with_filename,
         quiet: cli.quiet,
     };
+
+    if cli.needs_rich_search() || cli.mode == Mode::CountMatches || cli.mode == Mode::FilesWithoutMatch || cli.include_zero {
+        let files = if files.is_empty() {
+            collect_files(&paths, &cli)?
+        } else {
+            files
+        };
+        let matched = search_rich_files(&files, &matcher, &cli, with_filename)?;
+        return Ok(if matched { ExitCode::SUCCESS } else { ExitCode::from(1) });
+    }
 
     let matched = if fused {
         search_fused(&paths, &matcher, &cli, &printer)?
@@ -902,6 +948,67 @@ fn search_at_into(
     search_opened(&mut handle, true, display, matcher, cli, printer, out)
 }
 
+fn apply_path_sep(path: &str, cli: &Cli) -> String {
+    if let Some(sep) = cli.path_separator {
+        path.replace(['/', '\\'], &(sep as char).to_string())
+    } else {
+        path.to_string()
+    }
+}
+
+fn search_rich_files(
+    files: &[SearchPath],
+    matcher: &Matcher,
+    cli: &Cli,
+    with_filename: bool,
+) -> Result<bool, String> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    let mut out = OutBuf::new();
+    let mut stats = rich::RunStats::default();
+    let mut matched = false;
+    for file in files {
+        if cache::may_skip(&file.fs_path, matcher.hints(), cache::enabled(cli.cache)) {
+            continue;
+        }
+        let mut data = if cli.search_zip && zip::looks_compressed(&file.fs_path, &[]) {
+            zip::decompress_file(&file.fs_path)?
+        } else if fileio::resolve_mmap(cli.mmap, &cli.paths) == crate::cli::MmapMode::Always {
+            fileio::map_file(&file.fs_path).map_err(|e| format!("{}: {e}", file.display))?
+        } else {
+            std::fs::read(&file.fs_path).map_err(|e| format!("{}: {e}", file.display))?
+        };
+        if cli.search_zip {
+            let head = data.get(..8).unwrap_or(&data);
+            if zip::looks_compressed(&file.fs_path, head) {
+                data = zip::decompress_bytes(&file.fs_path, &data)?;
+            }
+        }
+        data = encoding::decode(&data, cli.encoding);
+        cache::remember(&file.fs_path, &data, cache::enabled(cli.cache));
+        let explicit = true;
+        if rich::search_rich(
+            &data,
+            matcher,
+            cli,
+            with_filename,
+            &file.display,
+            explicit,
+            &mut out,
+            &mut stats,
+        ) {
+            matched = true;
+        }
+    }
+    if cli.stats && !cli.quiet {
+        rich::write_stats(&mut out, &stats);
+    }
+    if !cli.quiet || cli.stats {
+        out.flush_to(&mut lock).map_err(|e| e.to_string())?;
+    }
+    Ok(matched || (cli.mode == Mode::FilesWithoutMatch && stats.files_searched > stats.files_matched))
+}
+
 fn search_opened(
     file: &mut std::fs::File,
     walked: bool,
@@ -911,6 +1018,18 @@ fn search_opened(
     printer: &Printer,
     out: &mut OutBuf,
 ) -> Result<bool, String> {
+    if cli.search_zip || cli.encoding != crate::cli::Encoding::Auto || cli.text || cli.binary {
+        let mut data = Vec::new();
+        use std::io::Read;
+        file.read_to_end(&mut data).map_err(|e| format!("{display}: {e}"))?;
+        if cli.search_zip {
+            data = zip::decompress_bytes(std::path::Path::new(display), &data)?;
+        }
+        data = encoding::decode(&data, cli.encoding);
+        let mut stats = rich::RunStats::default();
+        let hit = rich::search_rich(&data, matcher, cli, printer.with_filename, display, !walked, out, &mut stats);
+        return Ok(hit);
+    }
     let stats = search_file(
         file,
         walked,
@@ -925,8 +1044,8 @@ fn search_opened(
     .map_err(|e| format!("{display}: {e}"))?;
     if stats.matched && !printer.quiet {
         match cli.mode {
-            Mode::Count => out.write_count(printer.with_filename, display, stats.count),
-            Mode::FilesWithMatches => out.write_path_line(display),
+            Mode::Count | Mode::CountMatches => out.write_count(printer.with_filename, display, stats.count),
+            Mode::FilesWithMatches | Mode::FilesWithoutMatch | Mode::Files => out.write_path_line(display),
             Mode::Lines => {}
         }
     }

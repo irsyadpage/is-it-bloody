@@ -63,6 +63,10 @@ impl OutBuf {
         &self.buf
     }
 
+    pub fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }

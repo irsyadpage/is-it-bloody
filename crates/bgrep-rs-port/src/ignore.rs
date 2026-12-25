@@ -1,9 +1,10 @@
-//! Hierarchical `.ignore` / `.gitignore` filtering, matching ripgrep defaults.
+//! Hierarchical ignore filtering, matching ripgrep defaults.
 //!
-//! `.ignore` files apply in every walk. `.gitignore` applies only when a `.git`
-//! entry is found at the search root or an ancestor, which is the same
-//! `--require-git` default `rg` uses. `--no-ignore` turns both off. Explicit
-//! file arguments are still searched.
+//! `.ignore` / `.rgignore` apply in every walk. `.gitignore`, `.git/info/exclude`,
+//! and the global gitignore apply when a `.git` entry is found at the search
+//! root or an ancestor, which is the same `--require-git` default `rg` uses.
+//! `--no-ignore` turns the ignore stack off. Explicit file arguments are still
+//! searched.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -18,41 +19,71 @@ struct Rule {
     negated: bool,
     dir_only: bool,
     anchored: bool,
-    pattern: String,
+    pattern: Vec<u8>,
+    case_insensitive: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 struct DirRules {
     ignore: Vec<Rule>,
     gitignore: Vec<Rule>,
+    exclude: Vec<Rule>,
 }
 
 static CACHE: Mutex<Option<HashMap<PathBuf, DirRules>>> = Mutex::new(None);
 static GIT_CACHE: Mutex<Option<HashMap<PathBuf, Option<PathBuf>>>> = Mutex::new(None);
 static PLAIN_CACHE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+static GLOBAL_RULES: Mutex<Option<Vec<Rule>>> = Mutex::new(None);
 
 pub fn skip_walk_entry(parent: &Path, name: &OsStr, is_dir: bool, cli: &Cli) -> bool {
     let name_str = name.to_string_lossy();
     if !cli.hidden && name_str.starts_with('.') {
         return true;
     }
+    if extra_ignore_hit(&parent.join(name), is_dir, cli) {
+        return true;
+    }
     if cli.no_ignore {
         return false;
     }
-    is_ignored(&parent.join(name), is_dir)
+    is_ignored(&parent.join(name), is_dir, cli)
 }
 
-fn is_ignored(path: &Path, is_dir: bool) -> bool {
+pub fn extra_ignore_hit(path: &Path, is_dir: bool, cli: &Cli) -> bool {
+    if cli.no_ignore || cli.no_ignore_files || cli.ignore_files.is_empty() {
+        return false;
+    }
+    let rel = path_to_unix_bytes(path);
+    let mut ignored = false;
+    for file in &cli.ignore_files {
+        for rule in read_rules(Path::new(file), cli.ignore_file_case_insensitive) {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            if rule_matches(&rule, &rel) {
+                ignored = !rule.negated;
+            }
+        }
+    }
+    ignored
+}
+
+fn is_ignored(path: &Path, is_dir: bool, cli: &Cli) -> bool {
     if let Some(parent) = path.parent() {
-        if directory_has_no_ignore_rules(parent) {
+        if directory_has_no_ignore_rules(parent, cli) {
             return false;
         }
     }
     let git_root = git_root(path);
+    let in_repo = git_root.is_some() || cli.no_require_git;
+    let apply_git = in_repo && !cli.no_ignore_vcs;
     let mut layers: Vec<(PathBuf, DirRules)> = Vec::new();
     let mut current = path.parent();
     while let Some(dir) = current {
-        layers.push((dir.to_path_buf(), load_dir_rules(dir)));
+        layers.push((dir.to_path_buf(), load_dir_rules(dir, cli)));
+        if cli.no_ignore_parent {
+            break;
+        }
         current = dir.parent();
         if dir.parent().is_none() {
             break;
@@ -60,29 +91,59 @@ fn is_ignored(path: &Path, is_dir: bool) -> bool {
     }
     layers.reverse();
     let mut ignored = false;
+    if apply_git && !cli.no_ignore_global {
+            let rel = path
+            .file_name()
+            .map(os_bytes)
+            .unwrap_or_default();
+        let full = path_to_unix_bytes(path);
+        for rule in global_rules() {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            if rule_matches(&rule, &rel) || rule_matches(&rule, &full) {
+                ignored = !rule.negated;
+            }
+        }
+    }
+    if apply_git && !cli.no_ignore_exclude {
+        if let Some(root) = &git_root {
+            let rules = load_dir_rules(root, cli);
+            let rel = match path.strip_prefix(root) {
+                Ok(rel) => path_to_unix_bytes(rel),
+                Err(_) => path_to_unix_bytes(path),
+            };
+            for rule in &rules.exclude {
+                if rule.dir_only && !is_dir {
+                    continue;
+                }
+                if rule_matches(rule, &rel) {
+                    ignored = !rule.negated;
+                }
+            }
+        }
+    }
     for (base, rules) in layers {
         let rel = match path.strip_prefix(&base) {
             Ok(rel) => rel,
             Err(_) => continue,
         };
-        let rel_unix = path_to_unix(rel);
+        let rel_unix = path_to_unix_bytes(rel);
         if rel_unix.is_empty() {
             continue;
         }
-        for rule in &rules.ignore {
-            if rule.dir_only && !is_dir {
-                continue;
-            }
-            if rule_matches(rule, &rel_unix) {
-                ignored = !rule.negated;
-            }
-        }
-        let apply_git = git_root
-            .as_ref()
-            .map(|root| base.starts_with(root))
-            .unwrap_or(false);
         if apply_git {
             for rule in &rules.gitignore {
+                if rule.dir_only && !is_dir {
+                    continue;
+                }
+                if rule_matches(rule, &rel_unix) {
+                    ignored = !rule.negated;
+                }
+            }
+        }
+        if !cli.no_ignore_dot {
+            for rule in &rules.ignore {
                 if rule.dir_only && !is_dir {
                     continue;
                 }
@@ -95,20 +156,22 @@ fn is_ignored(path: &Path, is_dir: bool) -> bool {
     ignored
 }
 
-fn directory_has_no_ignore_rules(dir: &Path) -> bool {
+fn directory_has_no_ignore_rules(dir: &Path, cli: &Cli) -> bool {
     {
         let cache = PLAIN_CACHE.lock().unwrap();
         if let Some(map) = cache.as_ref() {
             if let Some(hit) = map.get(dir) {
-                return *hit;
+                return *hit && global_rules().is_empty();
             }
         }
     }
     let mut current = Some(dir.to_path_buf());
-    let mut plain = true;
+    let mut plain = global_rules().is_empty() || cli.no_ignore_global || cli.no_ignore_vcs;
     while let Some(item) = current {
-        let rules = load_dir_rules(&item);
-        if !rules.ignore.is_empty() || !rules.gitignore.is_empty() {
+        let rules = load_dir_rules(&item, cli);
+        if (!cli.no_ignore_dot && !rules.ignore.is_empty())
+            || (!cli.no_ignore_vcs && (!rules.gitignore.is_empty() || !rules.exclude.is_empty()))
+        {
             plain = false;
             break;
         }
@@ -151,7 +214,7 @@ fn git_root(path: &Path) -> Option<PathBuf> {
     found
 }
 
-fn load_dir_rules(dir: &Path) -> DirRules {
+fn load_dir_rules(dir: &Path, cli: &Cli) -> DirRules {
     let key = dir.to_path_buf();
     {
         let cache = CACHE.lock().unwrap();
@@ -161,12 +224,14 @@ fn load_dir_rules(dir: &Path) -> DirRules {
             }
         }
     }
+    let ci = cli.ignore_file_case_insensitive;
     let loaded = DirRules {
-        ignore: read_rules(&dir.join(".ignore"))
+        ignore: read_rules(&dir.join(".ignore"), ci)
             .into_iter()
-            .chain(read_rules(&dir.join(".rgignore")))
+            .chain(read_rules(&dir.join(".rgignore"), ci))
             .collect(),
-        gitignore: read_rules(&dir.join(".gitignore")),
+        gitignore: read_rules(&dir.join(".gitignore"), ci),
+        exclude: read_git_exclude(dir, ci),
     };
     let mut cache = CACHE.lock().unwrap();
     cache
@@ -175,75 +240,261 @@ fn load_dir_rules(dir: &Path) -> DirRules {
     loaded
 }
 
-fn read_rules(path: &Path) -> Vec<Rule> {
-    let Ok(text) = fs::read_to_string(path) else {
+fn read_git_exclude(dir: &Path, ci: bool) -> Vec<Rule> {
+    let git = dir.join(".git");
+    if git.is_dir() {
+        return read_rules(&git.join("info").join("exclude"), ci);
+    }
+    if git.is_file() {
+        if let Ok(text) = fs::read_to_string(&git) {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("gitdir:") {
+                    let gitdir = PathBuf::from(rest.trim());
+                    let resolved = if gitdir.is_absolute() {
+                        gitdir
+                    } else {
+                        dir.join(gitdir)
+                    };
+                    let common = resolved.join("commondir");
+                    let exclude_root = if common.is_file() {
+                        if let Ok(rel) = fs::read_to_string(&common) {
+                            let p = PathBuf::from(rel.trim());
+                            if p.is_absolute() {
+                                p
+                            } else {
+                                resolved.join(p)
+                            }
+                        } else {
+                            resolved.clone()
+                        }
+                    } else {
+                        resolved
+                    };
+                    return read_rules(&exclude_root.join("info").join("exclude"), ci);
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn global_rules() -> Vec<Rule> {
+    {
+        let cache = GLOBAL_RULES.lock().unwrap();
+        if let Some(rules) = cache.as_ref() {
+            return rules.clone();
+        }
+    }
+    let rules = resolve_global_ignore()
+        .map(|p| read_rules(&p, false))
+        .unwrap_or_default();
+    *GLOBAL_RULES.lock().unwrap() = Some(rules.clone());
+    rules
+}
+
+fn resolve_global_ignore() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home) = home.as_ref() {
+        let gitconfig = home.join(".gitconfig");
+        if let Ok(text) = fs::read_to_string(&gitconfig) {
+            if let Some(excl) = parse_gitconfig_excludes(&text, home) {
+                return Some(excl);
+            }
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("git").join("ignore"));
+    }
+    home.map(|h| h.join(".config").join("git").join("ignore"))
+}
+
+fn parse_gitconfig_excludes(text: &str, home: &Path) -> Option<PathBuf> {
+    let mut in_core = false;
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_core = line.to_ascii_lowercase().starts_with("[core]");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("excludesfile") {
+            let value = rest.trim_start_matches([' ', '=', '\t']).trim();
+            let original = line[line.len() - value.len()..].trim().trim_matches('"');
+            if original.is_empty() {
+                continue;
+            }
+            let path = if let Some(stripped) = original.strip_prefix("~/") {
+                home.join(stripped)
+            } else {
+                PathBuf::from(original)
+            };
+            found = Some(path);
+        }
+    }
+    found
+}
+
+fn read_rules(path: &Path, case_insensitive: bool) -> Vec<Rule> {
+    let Ok(mut bytes) = fs::read(path) else {
         return Vec::new();
     };
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes.drain(..3);
+    }
     let mut rules = Vec::new();
-    for raw in text.lines() {
-        if let Some(rule) = parse_rule(raw) {
-            rules.push(rule);
+    for raw in bytes.split(|&b| b == b'\n') {
+        for expanded in expand_braces_bytes(raw) {
+            if let Some(mut rule) = parse_rule_bytes(&expanded) {
+                rule.case_insensitive = case_insensitive;
+                rules.push(rule);
+            }
         }
     }
     rules
 }
 
-fn parse_rule(raw: &str) -> Option<Rule> {
+fn expand_braces_bytes(raw: &[u8]) -> Vec<Vec<u8>> {
+    let Some(start) = raw.iter().position(|&b| b == b'{') else {
+        return vec![raw.to_vec()];
+    };
+    let Some(end_rel) = raw[start + 1..].iter().position(|&b| b == b'}') else {
+        return vec![raw.to_vec()];
+    };
+    let end = start + 1 + end_rel;
+    let inner = &raw[start + 1..end];
+    if !inner.contains(&b',') {
+        return vec![raw.to_vec()];
+    }
+    let mut out = Vec::new();
+    for alt in inner.split(|&b| b == b',') {
+        let mut next = Vec::new();
+        next.extend_from_slice(&raw[..start]);
+        next.extend_from_slice(alt);
+        next.extend_from_slice(&raw[end + 1..]);
+        out.extend(expand_braces_bytes(&next));
+    }
+    out
+}
+
+fn trim_ignore_bytes(raw: &[u8]) -> &[u8] {
     let mut line = raw;
-    if line.ends_with('\r') {
+    if line.ends_with(&[b'\r']) {
         line = &line[..line.len() - 1];
     }
-    if line.is_empty() || line.starts_with('#') {
+    let mut end = line.len();
+    while end > 0 && line[end - 1] == b' ' {
+        let mut bs = 0usize;
+        let mut i = end - 1;
+        while i > 0 && line[i - 1] == b'\\' {
+            bs += 1;
+            i -= 1;
+        }
+        if bs % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &line[..end]
+}
+
+fn parse_rule_bytes(raw: &[u8]) -> Option<Rule> {
+    let mut line = trim_ignore_bytes(raw);
+    if line.is_empty() || line[0] == b'#' {
         return None;
     }
+    if line.starts_with(b"\\#") {
+        let mut owned = vec![b'#'];
+        owned.extend_from_slice(&line[2..]);
+        return Some(finish_rule_bytes(false, &owned));
+    }
     let mut negated = false;
-    if let Some(rest) = line.strip_prefix('!') {
+    if line[0] == b'!' {
         negated = true;
-        line = rest;
-    } else if let Some(rest) = line.strip_prefix("\\!") {
-        line = rest;
-        return Some(finish_rule(false, line));
+        line = &line[1..];
+    } else if line.starts_with(b"\\!") {
+        return Some(finish_rule_bytes(false, &line[1..]));
     }
     if line.is_empty() {
         return None;
     }
-    Some(finish_rule(negated, line))
+    Some(finish_rule_bytes(negated, line))
 }
 
-fn finish_rule(negated: bool, mut line: &str) -> Rule {
-    let dir_only = line.ends_with('/');
+fn finish_rule(negated: bool, line: &str) -> Rule {
+    finish_rule_bytes(negated, line.as_bytes())
+}
+
+fn finish_rule_bytes(negated: bool, mut line: &[u8]) -> Rule {
+    let dir_only = line.ends_with(b"/");
     if dir_only {
         line = &line[..line.len() - 1];
     }
-    let anchored = line.starts_with('/') || line.contains('/');
-    let pattern = line.trim_start_matches('/').replace('\\', "/");
+    let anchored = line.starts_with(b"/") || line.contains(&b'/');
+    let pattern = if line.starts_with(b"/") {
+        line[1..].to_vec()
+    } else {
+        line.to_vec()
+    };
     Rule {
         negated,
         dir_only,
         anchored,
         pattern,
+        case_insensitive: false,
     }
 }
 
-fn rule_matches(rule: &Rule, rel_unix: &str) -> bool {
+fn rule_matches(rule: &Rule, rel_unix: &[u8]) -> bool {
     if rule.pattern.is_empty() {
         return false;
     }
-    if rule.anchored {
-        glob_path(&rule.pattern, rel_unix)
+    let (pat, text) = if rule.case_insensitive {
+        (
+            rule.pattern.iter().map(|b| b.to_ascii_lowercase()).collect::<Vec<_>>(),
+            rel_unix.iter().map(|b| b.to_ascii_lowercase()).collect::<Vec<_>>(),
+        )
     } else {
-        rel_unix
-            .split('/')
-            .any(|part| glob_path(&rule.pattern, part))
-            || glob_path(&rule.pattern, rel_unix)
+        (rule.pattern.clone(), rel_unix.to_vec())
+    };
+    if rule.anchored {
+        glob_inner(&pat, &text)
+    } else {
+        text.split(|&b| b == b'/')
+            .any(|part| glob_inner(&pat, part))
+            || glob_inner(&pat, &text)
     }
 }
 
-fn path_to_unix(path: &Path) -> String {
-    path.components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+fn os_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+fn path_to_unix_bytes(path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, c) in path.components().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        out.extend(os_bytes(c.as_os_str()));
+    }
+    out
 }
 
 fn glob_path(pattern: &str, text: &str) -> bool {
@@ -287,10 +538,71 @@ fn glob_inner(pat: &[u8], text: &[u8]) -> bool {
     if text.is_empty() {
         return false;
     }
+    if pat[0] == b'[' {
+        if let Some((ok, next)) = class_match(pat, text[0]) {
+            return ok && glob_inner(&pat[next..], &text[1..]);
+        }
+    }
     if pat[0] == b'?' {
         return text[0] != b'/' && glob_inner(&pat[1..], &text[1..]);
     }
+    if pat[0] == b'\\' && pat.len() >= 2 {
+        let lit = pat[1];
+        return lit == text[0] && glob_inner(&pat[2..], &text[1..]);
+    }
+    if pat[0] == b'\\' && pat.len() == 1 {
+        return false;
+    }
     pat[0] == text[0] && glob_inner(&pat[1..], &text[1..])
+}
+
+fn class_match(pat: &[u8], ch: u8) -> Option<(bool, usize)> {
+    if pat.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut negated = false;
+    if i < pat.len() && (pat[i] == b'!' || pat[i] == b'^') {
+        negated = true;
+        i += 1;
+    }
+    let mut matched = false;
+    let mut any = false;
+    if i < pat.len() && pat[i] == b']' {
+        matched = ch == b']';
+        any = true;
+        i += 1;
+    }
+    while i < pat.len() && pat[i] != b']' {
+        let (cur, consumed) = if pat[i] == b'\\' && i + 1 < pat.len() {
+            (pat[i + 1], 2)
+        } else {
+            (pat[i], 1)
+        };
+        if i + consumed + 1 < pat.len() && pat[i + consumed] == b'-' && pat[i + consumed + 1] != b']'
+        {
+            let (hi, hi_n) = if pat[i + consumed + 1] == b'\\' && i + consumed + 2 < pat.len() {
+                (pat[i + consumed + 2], 2)
+            } else {
+                (pat[i + consumed + 1], 1)
+            };
+            if ch >= cur && ch <= hi {
+                matched = true;
+            }
+            i += consumed + 1 + hi_n;
+        } else {
+            if cur == ch {
+                matched = true;
+            }
+            i += consumed;
+        }
+        any = true;
+    }
+    if i < pat.len() && pat[i] == b']' && any {
+        Some((if negated { !matched } else { matched }, i + 1))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -300,15 +612,15 @@ mod tests {
     #[test]
     fn basename_star_matches_nested_file() {
         let rule = finish_rule(false, "*.log");
-        assert!(rule_matches(&rule, "d00/file_000.log"));
-        assert!(!rule_matches(&rule, "d00/file_000.txt"));
+        assert!(rule_matches(&rule, b"d00/file_000.log"));
+        assert!(!rule_matches(&rule, b"d00/file_000.txt"));
     }
 
     #[test]
     fn anchored_pattern_stays_at_root() {
         let rule = finish_rule(false, "/target");
-        assert!(rule_matches(&rule, "target"));
-        assert!(!rule_matches(&rule, "src/target"));
+        assert!(rule_matches(&rule, b"target"));
+        assert!(!rule_matches(&rule, b"src/target"));
     }
 
     #[test]
@@ -329,22 +641,7 @@ mod tests {
         std::fs::write(dir.join("skip.log"), "x").unwrap();
         let cli = crate::cli::Cli {
             pattern: "x".into(),
-            paths: vec![],
-            mode: crate::cli::Mode::Lines,
-            line_number: false,
-            with_filename: None,
-            quiet: false,
-            fixed: false,
-            ignore_case: false,
-            word: false,
-            threads: 1,
-            sort: crate::cli::SortMode::None,
-            hidden: false,
-            no_ignore: false,
-            globs: vec![],
-            types: vec![],
-            help: false,
-            version: false,
+            ..crate::cli::Cli::default()
         };
         assert!(!super::skip_walk_entry(
             &dir,
@@ -359,5 +656,44 @@ mod tests {
             &cli
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_info_exclude_skips_matching_child() {
+        let dir = std::env::temp_dir().join(format!(
+            "bgrep-rs-port-exclude-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git").join("info")).unwrap();
+        std::fs::write(dir.join(".git").join("info").join("exclude"), "*.excl\n").unwrap();
+        std::fs::write(dir.join("keep.txt"), "x").unwrap();
+        std::fs::write(dir.join("skip.excl"), "x").unwrap();
+        let cli = crate::cli::Cli {
+            pattern: "x".into(),
+            ..crate::cli::Cli::default()
+        };
+        assert!(!super::skip_walk_entry(
+            &dir,
+            std::ffi::OsStr::new("keep.txt"),
+            false,
+            &cli
+        ));
+        assert!(super::skip_walk_entry(
+            &dir,
+            std::ffi::OsStr::new("skip.excl"),
+            false,
+            &cli
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gitignore_escape_keeps_literal_star() {
+        let rule = super::parse_rule_bytes(br"foo\*bar").expect("escaped star");
+        assert!(rule_matches(&rule, b"foo*bar"));
+        assert!(!rule_matches(&rule, b"fooXbar"));
+        let hashed = super::parse_rule_bytes(br"\#keep").expect("escaped hash");
+        assert!(rule_matches(&hashed, b"#keep"));
     }
 }
