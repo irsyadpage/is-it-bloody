@@ -57,6 +57,6 @@ A full implementation does not have to clone every Blood compatibility quirk bef
 
 ## Current state
 
-`bgrep-rs` is the fast Rust implementation of `bgrep`. The close port, `bgrep-rs-port`, is not written yet.
+`bgrep-rs` is the fast Rust implementation of `bgrep`. `bgrep-rs-port` is the first close port.
 
 The other nine CLI-suite tools are listed in [suite.md](suite.md). The order of work is in [roadmap.md](roadmap.md).

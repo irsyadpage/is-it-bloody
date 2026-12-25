@@ -13,7 +13,7 @@ Measure whether Blood CLI tools are fast because of the Blood language, or becau
 
 Both must be real programs. Do not wrap `rg`, `jq`, `sort`, or the Blood binary.
 
-`bgrep-rs` is the fast `bgrep` implementation. `bgrep-rs-port` does not exist yet.
+`bgrep-rs` is the fast `bgrep` implementation. `bgrep-rs-port` is the close port.
 
 ## Benchmark rules
 

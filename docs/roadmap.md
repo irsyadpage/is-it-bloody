@@ -20,16 +20,15 @@ The comparison language for the current plan is Rust. C or C++ can be added late
 | Item | Status |
 |---|---|
 | Fast implementation `bgrep-rs` | Written and benchmarked |
-| Close port `bgrep-rs-port` | Not started |
-| Parity against `rg` | Passing on the nine workloads for `bgrep-rs` |
-| Results page | [bgrep/results.md](bgrep/results.md) records the fast implementation only |
+| Close port `bgrep-rs-port` | First port written and benchmarked |
+| Parity against `rg` | Passing on the nine workloads for both Rust binaries |
+| Results page | [bgrep/results.md](bgrep/results.md) records both implementations |
 
 Next `bgrep` work, in order:
 
-1. Keep improving `bgrep-rs` as the fast implementation: correctness, parity, and speed.
-2. Add `crates/bgrep-rs-port/` as the close port of Blood `bgrep`.
-3. Extend the `bgrep` benchmark so both Rust binaries are parity-checked and timed.
-4. Update [bgrep/results.md](bgrep/results.md) so the close port and the fast implementation are separate columns.
+1. Tighten `bgrep-rs-port` toward Blood `bgrep`'s SIMD scans and counts, then rerun the suite.
+2. Keep improving `bgrep-rs` as the fast implementation: correctness, parity, and speed.
+3. After those `bgrep` results are stable, start the next CLI-suite tool.
 
 Until the close port exists, describe `bgrep-rs` as the fast implementation, not as a copy of Blood `bgrep`.
 

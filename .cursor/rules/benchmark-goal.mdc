@@ -20,4 +20,4 @@ Parity against the lane rival comes before timing: exit code and SHA-256 of stdo
 
 Time each command as its own subprocess, monitor that PID, sample `/proc` about 100 times per second, and report mean and standard deviation. Record PMU counters when the machine can provide them.
 
-`bgrep-rs` is the fast `bgrep` implementation. `bgrep-rs-port` does not exist yet. Stay on `bgrep` until the roadmap says otherwise.
+`bgrep-rs` is the fast `bgrep` implementation. `bgrep-rs-port` is the close port. Stay on `bgrep` until the roadmap says otherwise.

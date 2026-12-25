@@ -1,51 +1,44 @@
-# Implementation: `bgrep-rs`
+# Implementation: `bgrep`
 
-`bgrep-rs` is the fast Rust implementation of Blood `bgrep`. It does the same search job and prints ripgrep-compatible output. It then uses ordinary Rust techniques to go as fast as it can.
+The `bgrep` lane has two Rust programs.
 
-It is not the close port. The close port, `bgrep-rs-port`, will follow Blood `bgrep`'s own strategy more closely and is not written yet. See [goal.md](../goal.md).
+| Crate | Binary | Role |
+|---|---|---|
+| `crates/bgrep-rs-port/` | `bgrep-rs-port` | Close port of Blood `bgrep` |
+| `crates/bgrep-rs/` | `bgrep-rs` | Fast implementation |
 
-The crate lives in `crates/bgrep-rs/`. Later Blood tools will get their own crates beside it.
+Both are real search tools. Neither wraps ripgrep.
 
-## What it is
+## Close port: `bgrep-rs-port`
 
-The program:
+The close port follows Blood `bgrep`'s strategy for the benchmarked job:
 
-- Parses a small set of ripgrep-style flags
-- Walks files and directories
-- Searches each file
-- Prints ripgrep-compatible lines, counts, or file names
+- 64 KiB first read
+- 256 KiB streaming for larger walked files
+- parallel `pread` counts on files of 2 MiB or more, with at most 4 workers
+- `openat` on Unix
+- literal scan with `memchr`, the Rust equivalent of Blood's SIMD literal scan
+- regex search with a required-substring prefilter, then the `regex` crate
+- parallel directory walks
+- path-ordered output for `--sort path`
 
-It does not call ripgrep's `grep-searcher` library. The search loop is local to this crate, so the comparison is about the program, not about hiding ripgrep behind another command name.
+It does not memory-map the 50 MB log. That is why its peak RSS on those rows is close to Blood `bgrep`, not to `rg`.
 
-## Layout
+Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source, and it does not yet include every Blood SIMD scanner or every ripgrep flag.
 
-| File | Role |
-|---|---|
-| `crates/bgrep-rs/src/main.rs` | Command dispatch, thread pools, sorted and unsorted walks |
-| `crates/bgrep-rs/src/cli.rs` | Flag parsing |
-| `crates/bgrep-rs/src/walk.rs` | Directory listing and path names |
-| `crates/bgrep-rs/src/fileio.rs` | File reads, including `openat` on Unix |
-| `crates/bgrep-rs/src/matcher.rs` | Literal and regex matching |
-| `crates/bgrep-rs/src/search.rs` | Line search over a file buffer |
-| `crates/bgrep-rs/src/output.rs` | Buffered stdout formatting |
+## Fast implementation: `bgrep-rs`
 
-## Search strategy
-
-The implementation uses techniques that are available in ordinary Rust:
+`bgrep-rs` does the same observable job and then uses ordinary Rust techniques to go as fast as it can:
 
 - Literal search with `memchr`
-- Regex search with the `regex` crate, plus a literal prefilter when the pattern has a required substring
+- Regex search with the `regex` crate and a literal prefilter
 - Memory mapping for large files
 - Parallel directory walks
 - Path-ordered output for `--sort path`
 - Buffered stdout
 
-Those choices overlap with Blood `bgrep` in places, and they differ in others. Blood `bgrep` uses its own SIMD scanners, its own regex engine, and a streaming read path. `bgrep-rs` uses `memchr`, the `regex` crate, and memory mapping for large files.
+Those choices overlap with Blood in places and differ in others. The fast implementation is allowed to use a different I/O path.
 
-If this fast implementation matches or beats Blood `bgrep`, the language is not required for that speed. The close port is still needed to ask whether Blood's own strategy needs Blood.
+## Shared limits
 
-## Limits
-
-`bgrep-rs` is not a complete ripgrep clone. Ignore-file handling is incomplete: `--no-ignore` is accepted, but `.gitignore` rules are not applied yet. The benchmark workloads used here do not depend on ignore files.
-
-The binary name is `bgrep-rs` so it can sit next to Blood `bgrep` without confusion.
+Neither program is a complete ripgrep clone. Ignore-file handling is incomplete: `--no-ignore` is accepted, but `.gitignore` rules are not applied yet. The benchmark workloads used here do not depend on ignore files.

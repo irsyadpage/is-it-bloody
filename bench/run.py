@@ -45,6 +45,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--corpus", default=str(ROOT / "bench" / "corpus"))
     parser.add_argument("--compiler", default=str(ROOT / "bench" / "compiler"))
     parser.add_argument("--bgrep-rs", default=str(ROOT / "target" / "release" / "bgrep-rs"))
+    parser.add_argument("--bgrep-rs-port", default=str(ROOT / "target" / "release" / "bgrep-rs-port"))
     parser.add_argument("--rg", default="rg")
     parser.add_argument("--rg-v3", default="")
     parser.add_argument("--bgrep", default="bgrep")
@@ -204,6 +205,12 @@ def main() -> int:
         return 2
     binaries.append(("rg", rg, ["--no-config"]))
     binaries.append(("bgrep-rs", bgrep_rs, []))
+    if args.bgrep_rs_port:
+        port = which(args.bgrep_rs_port)
+        if port:
+            binaries.append(("bgrep-rs-port", port, []))
+        else:
+            print("bgrep-rs-port not found; continuing without the close port")
     if args.rg_v3:
         rg_v3 = which(args.rg_v3)
         if not rg_v3:

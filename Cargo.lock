@@ -23,6 +23,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bgrep-rs-port"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "libc",
+ "memchr",
+ "regex",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"

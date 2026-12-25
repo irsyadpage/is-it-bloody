@@ -24,13 +24,13 @@ The close port asks whether Blood's strategy needs the Blood language. The fast 
 1. **Implementations.** Rust programs for each completed lane. The first of those is `bgrep-rs`, the fast `bgrep` implementation. It is a real search tool, not a wrapper around ripgrep.
 2. **Benchmark.** The `bench/` directory rebuilds Blood's published corpus, checks that every tool prints the same bytes, and only then records timings.
 
-`bgrep` is the first lane in progress. The close port of `bgrep` is not written yet. The other nine CLI-suite tools are listed in [docs/suite.md](docs/suite.md). The order of work is in [docs/roadmap.md](docs/roadmap.md).
+`bgrep` is the first lane in progress. It has a close port, `bgrep-rs-port`, and a fast implementation, `bgrep-rs`. The other nine CLI-suite tools are listed in [docs/suite.md](docs/suite.md). The order of work is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Current answer, for `bgrep` only
 
 On one Linux machine, after stdout matched ripgrep, the fast implementation `bgrep-rs` was at least as fast as both ripgrep and Blood `bgrep` on the nine search workloads used here.
 
-That shows Blood is not required to reach that speed on those workloads. It does not yet show what happens when Rust follows Blood `bgrep`'s own strategy. That second measurement needs `bgrep-rs-port`.
+The close port matched the same output and, on the 50 MB log, Blood's streaming memory shape. This first close port did not match Blood `bgrep`'s speed on every row.
 
 The other Blood tools have not been measured here yet.
 
@@ -45,11 +45,12 @@ Read the caveats before quoting the table:
 ## Repository layout
 
 ```text
-crates/bgrep-rs/     Fast Rust implementation of the bgrep lane
-bench/               Shared corpus generator and timing runner
-bench/bgrep/         Workloads for the bgrep lane
-docs/                Goal, methodology, roadmap, and suite list
-docs/bgrep/          Implementation notes and results for bgrep
+crates/bgrep-rs-port/  Close Rust port of Blood bgrep
+crates/bgrep-rs/       Fast Rust implementation of the bgrep lane
+bench/                 Shared corpus generator and timing runner
+bench/bgrep/           Workloads for the bgrep lane
+docs/                  Goal, methodology, roadmap, and suite list
+docs/bgrep/            Implementation notes and results for bgrep
 ```
 
 A later tool follows the same pattern: `crates/<tool>-rs-port/`, `crates/<tool>-rs/`, `bench/<tool>/`, and `docs/<tool>/`.
@@ -69,7 +70,7 @@ You need Linux, Python 3, official `rg`, and optionally Blood `bgrep`.
 
 ```sh
 python3 bench/gen_corpus.py bench/corpus
-cargo build --release -p bgrep-rs
+cargo build --release --workspace
 python3 bench/run.py --tool bgrep
 ```
 
@@ -93,7 +94,7 @@ If the fast implementation matches Blood, the language is not required for that 
 
 | Blood tool | Usual rival | Close port | Fast implementation | Benchmark |
 |---|---|---|---|---|
-| `bgrep` | `rg` | Not started | `bgrep-rs` is in this repo | Nine workloads, parity checked for `bgrep-rs` |
+| `bgrep` | `rg` | `bgrep-rs-port` is in this repo | `bgrep-rs` is in this repo | Nine workloads, parity checked for both |
 | `bfd` | `fd` | Not started | Not started | Not started |
 | `bjq` | `jq` | Not started | Not started | Not started |
 | `bawk` | `mawk` / `gawk` | Not started | Not started | Not started |

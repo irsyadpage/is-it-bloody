@@ -1,0 +1,19 @@
+[package]
+name = "bgrep-rs-port"
+version = "0.1.0"
+edition = "2021"
+description = "Close Rust port of Blood bgrep strategy: streaming reads, chunked search, and parallel pread"
+license = "MIT OR Unlicense"
+publish = false
+
+[[bin]]
+name = "bgrep-rs-port"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1.1"
+memchr = "2.7"
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
