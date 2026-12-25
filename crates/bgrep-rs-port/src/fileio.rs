@@ -1,23 +1,34 @@
 //! File reads that follow Blood `bgrep`.
 //!
-//! The first read is 64 KiB. Medium files are finished into a reused buffer.
-//! Walked files larger than 256 KiB stream in 256 KiB chunks. Files of 2 MiB
-//! or more can be counted with parallel `pread`. There is no memory mapping.
+//! The first read is 64 KiB into a thread-local buffer. Small regular files
+//! skip the trailing `read() -> 0` when the first read already returned the
+//! whole file. Medium files finish into that reused buffer. Walked files
+//! larger than 256 KiB and explicit files of 2 MiB or more stay open and
+//! stream in 256 KiB chunks. Files of 2 MiB or more can be counted with
+//! parallel `pread` windows. There is no memory mapping.
 
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read};
-#[cfg(not(unix))]
-use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 pub const READ_BLOCK: usize = 64 * 1024;
 pub const CHUNK: usize = 256 * 1024;
 pub const HUGE: u64 = 2 * 1024 * 1024;
 pub const WALKED_WHOLE_MAX: u64 = 256 * 1024;
+pub const PAR_WINDOW: usize = 256 * 1024;
 
 thread_local! {
     static READ_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(CHUNK));
+    static CARRY_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(CHUNK));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadKind {
+    Empty,
+    Whole,
+    Huge { size: u64 },
+    Binary,
 }
 
 pub fn open_path(path: &Path) -> io::Result<File> {
@@ -41,6 +52,7 @@ pub fn open_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
             ));
         }
         stack[..bytes.len()].copy_from_slice(bytes);
+        stack[bytes.len()] = 0;
         stack.as_ptr().cast::<libc::c_char>()
     } else {
         heap = CString::new(bytes)
@@ -59,29 +71,6 @@ pub fn file_size(file: &File) -> io::Result<u64> {
     Ok(file.metadata()?.len())
 }
 
-pub fn read_prefix(file: &mut File, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
-    buf.clear();
-    read_block(file, buf, max)
-}
-
-pub fn read_more(file: &mut File, buf: &mut Vec<u8>) -> io::Result<usize> {
-    let start = buf.len();
-    let mut tmp = [0u8; CHUNK];
-    loop {
-        match file.read(&mut tmp) {
-            Ok(0) => return Ok(buf.len() - start),
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if n < tmp.len() {
-                    return Ok(buf.len() - start);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 pub fn with_read_buf<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
     READ_BUF.with(|slot| {
         let mut buf = slot.borrow_mut();
@@ -90,44 +79,127 @@ pub fn with_read_buf<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
     })
 }
 
+pub fn with_carry_buf<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    CARRY_BUF.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        buf.clear();
+        f(&mut buf)
+    })
+}
+
+/// Load one already-opened file the way Blood `read_lean` does.
+///
+/// `check_binary` is false for explicit `-c`, matching Blood's `NulSkip.Count`.
+pub fn load_opened(
+    file: &mut File,
+    walked: bool,
+    check_binary: bool,
+    buf: &mut Vec<u8>,
+) -> io::Result<LoadKind> {
+    buf.clear();
+    if buf.capacity() < READ_BLOCK {
+        buf.reserve(READ_BLOCK - buf.capacity());
+    }
+    let size = file_size(file).unwrap_or(0);
+    let first = read_append(file, buf, READ_BLOCK)?;
+    if first == 0 {
+        return Ok(LoadKind::Empty);
+    }
+    if check_binary && looks_binary(buf) {
+        return Ok(LoadKind::Binary);
+    }
+    let whole_max = if walked { WALKED_WHOLE_MAX } else { HUGE };
+    if size > 0 && buf.len() as u64 == size {
+        // First read already consumed the regular file: skip the trailing EOF read.
+        if size >= whole_max {
+            return Ok(LoadKind::Huge { size });
+        }
+        return Ok(LoadKind::Whole);
+    }
+    if size >= whole_max {
+        return Ok(LoadKind::Huge { size });
+    }
+    if first < READ_BLOCK && (size == 0 || buf.len() as u64 >= size) {
+        return Ok(LoadKind::Whole);
+    }
+    loop {
+        if size > 0 && buf.len() as u64 >= size {
+            break;
+        }
+        let prev = buf.len();
+        let got = read_append(file, buf, READ_BLOCK)?;
+        if got == 0 {
+            break;
+        }
+        if check_binary && memchr::memchr(0, &buf[prev..]).is_some() {
+            return Ok(LoadKind::Binary);
+        }
+        if buf.len() as u64 >= whole_max {
+            let live = if size > 0 { size } else { file_size(file).unwrap_or(buf.len() as u64) };
+            if live >= whole_max {
+                return Ok(LoadKind::Huge { size: live });
+            }
+        }
+    }
+    Ok(LoadKind::Whole)
+}
+
+pub fn read_append(file: &mut File, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
+    if max == 0 {
+        return Ok(0);
+    }
+    if buf.capacity() < buf.len() + max {
+        buf.reserve(max);
+    }
+    let start = buf.len();
+    loop {
+        let spare = buf.spare_capacity_mut();
+        if spare.is_empty() {
+            buf.reserve(max);
+            continue;
+        }
+        let want = max.min(spare.len());
+        let dst = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), want) };
+        match file.read(dst) {
+            Ok(n) => {
+                unsafe {
+                    buf.set_len(start + n);
+                }
+                return Ok(n);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub fn pread_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
         file.read_at(buf, offset)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let mut file = file.try_clone()?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read(buf)
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, buf);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pread is not available on this platform",
+        ))
     }
 }
 
-fn read_block(file: &mut File, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
-    if buf.capacity() < max {
-        buf.reserve(max - buf.capacity());
-    }
+pub fn pread_fill(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0usize;
-    while filled < max {
-        let spare = buf.spare_capacity_mut();
-        if spare.is_empty() {
-            buf.reserve(max);
-            continue;
-        }
-        let want = (max - filled).min(spare.len());
-        let dst = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), want) };
-        match file.read(dst) {
+    while filled < buf.len() {
+        match pread_at(file, offset + filled as u64, &mut buf[filled..]) {
             Ok(0) => break,
-            Ok(n) => {
-                filled += n;
-                unsafe {
-                    buf.set_len(filled);
-                }
-                if n < want {
-                    break;
-                }
-            }
+            Ok(n) => filled += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
@@ -138,4 +210,11 @@ fn read_block(file: &mut File, buf: &mut Vec<u8>, max: usize) -> io::Result<usiz
 pub fn looks_binary(data: &[u8]) -> bool {
     let n = data.len().min(READ_BLOCK);
     memchr::memchr(0, &data[..n]).is_some()
+}
+
+pub fn last_line_end(data: &[u8]) -> usize {
+    match memchr::memrchr(b'\n', data) {
+        Some(i) => i + 1,
+        None => 0,
+    }
 }

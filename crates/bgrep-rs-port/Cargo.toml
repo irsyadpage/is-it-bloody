@@ -2,7 +2,7 @@
 name = "bgrep-rs-port"
 version = "0.1.0"
 edition = "2021"
-description = "Close Rust port of Blood bgrep strategy: streaming reads, chunked search, and parallel pread"
+description = "Close Rust port of Blood bgrep: 64 KiB reads, 256 KiB streaming, CountSink literals, regex prefilters, and parallel pread"
 license = "MIT OR Unlicense"
 publish = false
 

@@ -56,12 +56,13 @@ fn run() -> Result<ExitCode, String> {
     let search_roots_are_dirs = paths.iter().any(|p| std::path::Path::new(p).is_dir());
     let fused = cli.threads > 1 && cli.sort != SortMode::Path && search_roots_are_dirs;
     let sorted_fused = cli.threads > 1 && cli.sort == SortMode::Path && search_roots_are_dirs;
-    let files = if fused || sorted_fused {
+    let seq_walk = cli.threads == 1 && search_roots_are_dirs;
+    let files = if fused || sorted_fused || seq_walk {
         Vec::new()
     } else {
         collect_files(&paths, &cli)?
     };
-    if !fused && !sorted_fused && files.is_empty() {
+    if !fused && !sorted_fused && !seq_walk && files.is_empty() {
         return Ok(ExitCode::from(1));
     }
 
@@ -78,6 +79,8 @@ fn run() -> Result<ExitCode, String> {
         search_fused(&paths, &matcher, &cli, &printer)?
     } else if sorted_fused {
         search_sorted_walk(&paths, &matcher, &cli, &printer)?
+    } else if seq_walk {
+        search_seq_walk(&paths, &matcher, &cli, &printer)?
     } else if files.len() == 1 {
         search_single(&files[0], &matcher, &cli, &printer)?
     } else if cli.threads == 1 {
@@ -145,6 +148,150 @@ fn search_sequential(
         out.maybe_flush(&mut lock).map_err(|e| e.to_string())?;
     }
     out.flush_to(&mut lock).map_err(|e| e.to_string())?;
+    Ok(matched)
+}
+
+fn search_seq_walk(
+    paths: &[String],
+    matcher: &Matcher,
+    cli: &Cli,
+    printer: &Printer,
+) -> Result<bool, String> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    let mut out = OutBuf::new();
+    let mut matched = false;
+    for raw in paths {
+        let path = std::path::Path::new(raw);
+        let meta = std::fs::metadata(path).map_err(|e| format!("{raw}: {e}"))?;
+        if meta.is_file() {
+            if walk::file_allowed(path, raw, cli) {
+                let file = SearchPath {
+                    fs_path: path.to_path_buf(),
+                    display: walk::display_path(raw),
+                };
+                if search_one_into(&file, matcher, cli, printer, &mut out)? {
+                    matched = true;
+                }
+            }
+        } else if meta.is_dir() {
+            if search_seq_dir(path, &walk::display_path(raw), matcher, cli, printer, &mut out)? {
+                matched = true;
+            }
+        } else {
+            return Err(format!("{raw}: not a file or directory"));
+        }
+        out.maybe_flush(&mut lock).map_err(|e| e.to_string())?;
+    }
+    out.flush_to(&mut lock).map_err(|e| e.to_string())?;
+    Ok(matched)
+}
+
+fn search_seq_dir(
+    dir: &std::path::Path,
+    display: &str,
+    matcher: &Matcher,
+    cli: &Cli,
+    printer: &Printer,
+    out: &mut OutBuf,
+) -> Result<bool, String> {
+    let mut matched = false;
+    let dir_file = std::fs::File::open(dir).ok();
+    let entries = if cli.sort == SortMode::Path {
+        None
+    } else {
+        Some(std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?)
+    };
+    if cli.sort == SortMode::Path {
+        for entry in walk::list_dir_sorted(dir, cli)? {
+            let name_str = entry.name.to_string_lossy();
+            let child_display = walk::child_display(display, &name_str);
+            if entry.is_dir {
+                if search_seq_dir(
+                    &dir.join(&entry.name),
+                    &child_display,
+                    matcher,
+                    cli,
+                    printer,
+                    out,
+                )? {
+                    matched = true;
+                }
+            } else if entry.is_file && walk::file_allowed(std::path::Path::new(&entry.name), &child_display, cli)
+            {
+                let hit = if let Some(dir_file) = dir_file.as_ref() {
+                    search_at_into(
+                        dir_file,
+                        dir,
+                        &entry.name,
+                        &child_display,
+                        matcher,
+                        cli,
+                        printer,
+                        out,
+                    )?
+                } else {
+                    let file = SearchPath {
+                        fs_path: dir.join(&entry.name),
+                        display: child_display,
+                    };
+                    search_one_into(&file, matcher, cli, printer, out)?
+                };
+                if hit {
+                    matched = true;
+                }
+            }
+        }
+        return Ok(matched);
+    }
+    let mut file_display = String::with_capacity(256);
+    for entry in entries.unwrap().filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !cli.hidden && name_str.starts_with('.') {
+            continue;
+        }
+        let ty = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+        if ty.is_dir() {
+            if search_seq_dir(
+                &dir.join(&name),
+                &walk::child_display(display, &name_str),
+                matcher,
+                cli,
+                printer,
+                out,
+            )? {
+                matched = true;
+            }
+        } else if ty.is_file() {
+            walk::fill_child_display(&mut file_display, display, &name_str);
+            if walk::file_allowed(std::path::Path::new(&name), &file_display, cli) {
+                let hit = if let Some(dir_file) = dir_file.as_ref() {
+                    search_at_into(
+                        dir_file,
+                        dir,
+                        &name,
+                        &file_display,
+                        matcher,
+                        cli,
+                        printer,
+                        out,
+                    )?
+                } else {
+                    let file = SearchPath {
+                        fs_path: dir.join(&name),
+                        display: file_display.clone(),
+                    };
+                    search_one_into(&file, matcher, cli, printer, out)?
+                };
+                if hit {
+                    matched = true;
+                }
+            }
+        }
+    }
     Ok(matched)
 }
 

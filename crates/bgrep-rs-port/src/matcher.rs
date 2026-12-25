@@ -1,9 +1,11 @@
 //! Literal and regex matching for the close port.
 //!
 //! Plain literals take a fast path, matching Blood `bgrep`'s literal scanner
-//! with Rust `memchr`. Other patterns use the `regex` crate, plus a required
-//! substring prefilter, which is the same strategy as Blood's regex hints.
+//! with Rust `memchr`. Other patterns use the `regex` crate, plus required
+//! substrings and small class expansions as prefilters, which is the same
+//! strategy as Blood's leading-literal and required-literal hints.
 
+use aho_corasick::AhoCorasick;
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::cli::Cli;
@@ -12,6 +14,7 @@ use crate::cli::Cli;
 pub struct Matcher {
     inner: MatcherInner,
     prefilters: Vec<Vec<u8>>,
+    ac: Option<AhoCorasick>,
 }
 
 #[derive(Clone)]
@@ -34,6 +37,7 @@ impl Matcher {
                     needle: cli.pattern.as_bytes().to_vec(),
                 },
                 prefilters: Vec::new(),
+                ac: None,
             });
         }
         if !cli.word && !cli.ignore_case && !cli.fixed {
@@ -42,9 +46,12 @@ impl Matcher {
                 .dot_matches_new_line(false)
                 .build()
                 .map_err(|e| format!("invalid pattern: {e}"))?;
+            let prefilters = regex_prefilters(&cli.pattern);
+            let ac = build_ac(&prefilters);
             return Ok(Self {
                 inner: MatcherInner::Regex(regex),
-                prefilters: regex_prefilters(&cli.pattern),
+                prefilters,
+                ac,
             });
         }
 
@@ -70,11 +77,22 @@ impl Matcher {
                 regex: Some(regex),
             },
             prefilters: Vec::new(),
+            ac: None,
         })
     }
 
-    pub fn prefilters(&self) -> &[Vec<u8>] {
-        &self.prefilters
+    pub fn has_prefilter(&self) -> bool {
+        !self.prefilters.is_empty()
+    }
+
+    pub fn find_prefilter(&self, data: &[u8], pos: usize) -> Option<usize> {
+        if pos >= data.len() || self.prefilters.is_empty() {
+            return None;
+        }
+        if let Some(ac) = self.ac.as_ref() {
+            return ac.find(&data[pos..]).map(|m| pos + m.start());
+        }
+        find_prefilter_scan(data, pos, &self.prefilters)
     }
 
     pub fn literal(&self) -> Option<&[u8]> {
@@ -115,11 +133,52 @@ impl Matcher {
     }
 }
 
+fn build_ac(prefilters: &[Vec<u8>]) -> Option<AhoCorasick> {
+    if prefilters.is_empty() {
+        None
+    } else {
+        AhoCorasick::new(prefilters).ok()
+    }
+}
+
+fn find_prefilter_scan(data: &[u8], pos: usize, prefilters: &[Vec<u8>]) -> Option<usize> {
+    let mut best = None;
+    for pref in prefilters {
+        if pref.is_empty() {
+            continue;
+        }
+        if let Some(rel) = memchr::memmem::find(&data[pos..], pref) {
+            let at = pos + rel;
+            best = Some(best.map(|b: usize| b.min(at)).unwrap_or(at));
+        }
+    }
+    best
+}
+
+/// Extract required literals and small class/alternation expansions.
+///
+/// Blood compiles leading literals and AST required literals, then scans those
+/// before the DFA. This port does the same job with a pattern walk: keep the
+/// longest required run, expand a following small class, and expand a small
+/// parenthesized alternation of literals.
 fn regex_prefilters(pattern: &str) -> Vec<Vec<u8>> {
     let bytes = pattern.as_bytes();
     let mut best: Vec<Vec<u8>> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += if i + 1 < bytes.len() { 2 } else { 1 };
+            continue;
+        }
+        if bytes[i] == b'(' {
+            if let Some((alts, next)) = small_alt(bytes, i) {
+                consider(&mut best, alts);
+                i = next;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if is_meta(bytes[i]) {
             i += 1;
             continue;
@@ -129,31 +188,82 @@ fn regex_prefilters(pattern: &str) -> Vec<Vec<u8>> {
             i += 1;
         }
         let lit = &bytes[start..i];
-        if lit.len() < 3 {
-            continue;
-        }
         if i < bytes.len() && bytes[i] == b'[' {
-            if let Some(class) = small_class(bytes, i) {
-                let mut expanded = Vec::new();
-                for b in class.0 {
-                    let mut p = lit.to_vec();
-                    p.push(b);
-                    expanded.push(p);
+            if let Some((class, next)) = small_class(bytes, i) {
+                if !lit.is_empty() {
+                    let mut expanded = Vec::new();
+                    for b in class {
+                        let mut p = lit.to_vec();
+                        p.push(b);
+                        expanded.push(p);
+                    }
+                    consider(&mut best, expanded);
+                    i = next;
+                    continue;
                 }
-                if best.is_empty()
-                    || expanded.first().map(|v| v.len()).unwrap_or(0) >= best[0].len()
-                {
-                    best = expanded;
-                }
-                i = class.1;
-                continue;
             }
         }
-        if best.is_empty() || lit.len() > best[0].len() {
-            best = vec![lit.to_vec()];
+        if lit.len() >= 2 {
+            consider(&mut best, vec![lit.to_vec()]);
         }
     }
     best
+}
+
+fn consider(best: &mut Vec<Vec<u8>>, cand: Vec<Vec<u8>>) {
+    if cand.is_empty() || cand.iter().any(|v| v.len() < 2) {
+        return;
+    }
+    let cand_min = cand.iter().map(|v| v.len()).min().unwrap_or(0);
+    let best_min = best.iter().map(|v| v.len()).min().unwrap_or(0);
+    if best.is_empty() || cand_min > best_min || (cand_min == best_min && cand.len() < best.len()) {
+        *best = cand;
+    }
+}
+
+fn small_alt(bytes: &[u8], start: usize) -> Option<(Vec<Vec<u8>>, usize)> {
+    if start >= bytes.len() || bytes[start] != b'(' {
+        return None;
+    }
+    let mut i = start + 1;
+    if i + 1 < bytes.len() && bytes[i] == b'?' && bytes[i + 1] == b':' {
+        i += 2;
+    }
+    let mut arms: Vec<Vec<u8>> = vec![Vec::new()];
+    while i < bytes.len() {
+        match bytes[i] {
+            b')' => {
+                if arms.iter().any(|a| a.len() < 2) || arms.len() < 2 || arms.len() > 16 {
+                    return None;
+                }
+                return Some((arms, i + 1));
+            }
+            b'|' => {
+                arms.push(Vec::new());
+                i += 1;
+            }
+            b'[' => {
+                let (class, next) = small_class(bytes, i)?;
+                let prefix = arms.last().cloned().unwrap_or_default();
+                arms.pop();
+                for b in class {
+                    let mut arm = prefix.clone();
+                    arm.push(b);
+                    arms.push(arm);
+                }
+                i = next;
+            }
+            b'\\' | b'(' | b'.' | b'*' | b'+' | b'?' | b'{' | b'^' | b'$' => return None,
+            b => {
+                arms.last_mut()?.push(b);
+                i += 1;
+            }
+        }
+        if arms.len() > 16 {
+            return None;
+        }
+    }
+    None
 }
 
 fn small_class(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
@@ -161,12 +271,15 @@ fn small_class(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
         return None;
     }
     let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'^' {
+        return None;
+    }
     let mut out = Vec::new();
     while i < bytes.len() && bytes[i] != b']' {
         if i + 2 < bytes.len() && bytes[i + 1] == b'-' && bytes[i + 2] != b']' {
             let a = bytes[i];
             let b = bytes[i + 2];
-            if a <= b && (b - a) <= 8 {
+            if a <= b && (b - a) <= 16 {
                 for c in a..=b {
                     out.push(c);
                 }
@@ -180,7 +293,7 @@ fn small_class(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
             out.push(bytes[i]);
             i += 1;
         }
-        if out.len() > 8 {
+        if out.len() > 16 {
             return None;
         }
     }
@@ -199,12 +312,7 @@ fn is_meta(b: u8) -> bool {
 }
 
 fn is_plain_literal(pattern: &str) -> bool {
-    !pattern.bytes().any(|b| {
-        matches!(
-            b,
-            b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'
-        )
-    })
+    !pattern.bytes().any(is_meta)
 }
 
 fn literal_match(line: &[u8], needle: &[u8], ignore_case: bool, word: bool) -> bool {

@@ -76,7 +76,7 @@ pub fn fill_child_display(out: &mut String, display: &str, name: &str) {
         out.push_str(name);
     } else {
         out.push_str(display);
-        out.push('/');
+        out.push(std::path::MAIN_SEPARATOR);
         out.push_str(name);
     }
 }
@@ -124,11 +124,7 @@ fn walk_dir_parallel(
         if !cli.hidden && name_str.starts_with('.') {
             continue;
         }
-        let child_display = if display.is_empty() || display == "." {
-            name_str.to_string()
-        } else {
-            format!("{display}/{name_str}")
-        };
+        let child_display = child_display(display, &name_str);
         let path = entry.path();
         let ty = entry
             .file_type()
@@ -188,11 +184,7 @@ fn walk_dir(dir: &Path, display: &str, cli: &Cli, out: &mut Vec<SearchPath>) -> 
         if !cli.hidden && name_str.starts_with('.') {
             continue;
         }
-        let child_display = if display.is_empty() || display == "." {
-            name_str.to_string()
-        } else {
-            format!("{display}/{name_str}")
-        };
+        let child_display = child_display(display, &name_str);
         let path = entry.path();
         let ty = entry
             .file_type()
@@ -302,6 +294,6 @@ pub fn display_path(raw: &str) -> String {
     if trimmed.is_empty() {
         raw.to_string()
     } else {
-        trimmed.replace('\\', "/")
+        trimmed.to_string()
     }
 }

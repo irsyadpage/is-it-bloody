@@ -13,18 +13,18 @@ Both are real search tools. Neither wraps ripgrep.
 
 The close port follows Blood `bgrep`'s strategy for the benchmarked job:
 
-- 64 KiB first read
-- 256 KiB streaming for larger walked files
-- parallel `pread` counts on files of 2 MiB or more, with at most 4 workers
+- 64 KiB first read, then 256 KiB streaming
+- walked files larger than 256 KiB stream
+- parallel `pread` counts on files of 2 MiB or more
 - `openat` on Unix
-- literal scan with `memchr`, the Rust equivalent of Blood's SIMD literal scan
-- regex search with a required-substring prefilter, then the `regex` crate
+- literal scan with `memchr`, then a CountSink-style `-c` path that skips to the next newline
+- regex search with required-literal prefilters, then the `regex` crate
 - parallel directory walks
 - path-ordered output for `--sort path`
 
 It does not memory-map the 50 MB log. That is why its peak RSS on those rows is close to Blood `bgrep`, not to `rg`.
 
-Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source, and it does not yet include every Blood SIMD scanner or every ripgrep flag.
+Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Blood's AVX2 kernels, regex engine, gitignore handling, and most extra flags are still different. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
 
 ## Fast implementation: `bgrep-rs`
 
