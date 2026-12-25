@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+
+# Benchmark corpus and receipts generated on this machine
+/bench/corpus/
+/bench/out/
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
