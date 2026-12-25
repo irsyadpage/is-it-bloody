@@ -5,7 +5,8 @@
 //! whole file. Medium files finish into that reused buffer. Walked files
 //! larger than 256 KiB and explicit files of 2 MiB or more stay open and
 //! stream in 256 KiB chunks. Files of 2 MiB or more can be counted with
-//! parallel `pread` windows. There is no memory mapping.
+//! parallel `pread` windows. Named-file `--mmap` / auto maps read the
+//! whole file through a read-only mapping.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -67,6 +68,11 @@ pub fn open_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     } else {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
+}
+
+#[cfg(windows)]
+pub fn open_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    crate::winfs::open_at(dir, name, false, true)
 }
 
 pub fn file_size(file: &File) -> io::Result<u64> {
@@ -131,10 +137,212 @@ pub fn mmap_nul_limit(_mmap_always: bool) -> usize {
     READ_BLOCK
 }
 
+/// Read-only mapping of a regular file. The mapped bytes stay in place for
+/// the lifetime of this handle; search walks that slice instead of copying
+/// the file into a heap buffer.
+pub struct MappedFile {
+    ptr: *const u8,
+    len: usize,
+    #[cfg(windows)]
+    mapping: *mut core::ffi::c_void,
+    fallback: Vec<u8>,
+}
+
+unsafe impl Send for MappedFile {}
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    pub fn as_slice(&self) -> &[u8] {
+        if !self.fallback.is_empty() || self.ptr.is_null() {
+            return &self.fallback;
+        }
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        if self.ptr.is_null() || self.len == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+        #[cfg(windows)]
+        unsafe {
+            UnmapViewOfFile(self.ptr.cast());
+            if !self.mapping.is_null() {
+                CloseHandle(self.mapping);
+            }
+        }
+        self.ptr = std::ptr::null();
+        self.len = 0;
+    }
+}
+
+/// Blood maps a serial explicit huge file (`HUGE..=MMAP_STREAM_MAX`) when
+/// mmap is Always. Multi-thread counts keep parallel `pread`.
+pub const MMAP_STREAM_MAX: u64 = 536_870_912;
+
+pub fn use_mapped_search(cli_threads: usize, walked: bool, size: u64, mmap_always: bool) -> bool {
+    mmap_always && !walked && cli_threads <= 1 && size >= HUGE && size <= MMAP_STREAM_MAX
+}
+
 /// Map a regular file read-only when the run's mmap policy says Always.
-/// The close port reads the bytes; the NUL window stays the first 64 KiB.
-pub fn map_file(path: &Path) -> io::Result<Vec<u8>> {
-    std::fs::read(path)
+/// The NUL window stays the first 64 KiB of the mapped slice.
+pub fn map_file(path: &Path) -> io::Result<MappedFile> {
+    let file = File::open(path)?;
+    map_opened(&file)
+}
+
+pub fn map_opened(file: &File) -> io::Result<MappedFile> {
+    let size = file.metadata()?.len();
+    if size == 0 {
+        return Ok(MappedFile {
+            ptr: std::ptr::null(),
+            len: 0,
+            #[cfg(windows)]
+            mapping: std::ptr::null_mut(),
+            fallback: Vec::new(),
+        });
+    }
+    map_bytes(file, size)
+}
+
+#[cfg(unix)]
+fn map_bytes(file: &File, size: u64) -> io::Result<MappedFile> {
+    use std::os::fd::AsRawFd;
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size as usize,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(MappedFile {
+        ptr: ptr.cast::<u8>(),
+        len: size as usize,
+        fallback: Vec::new(),
+    })
+}
+
+#[cfg(windows)]
+type WinHandle = *mut core::ffi::c_void;
+
+#[cfg(windows)]
+extern "system" {
+    fn CreateFileMappingW(
+        file: WinHandle,
+        attr: *mut core::ffi::c_void,
+        protect: u32,
+        max_high: u32,
+        max_low: u32,
+        name: *const u16,
+    ) -> WinHandle;
+    fn MapViewOfFile(
+        mapping: WinHandle,
+        access: u32,
+        off_high: u32,
+        off_low: u32,
+        bytes: usize,
+    ) -> *mut core::ffi::c_void;
+    fn UnmapViewOfFile(addr: *const core::ffi::c_void) -> i32;
+    fn CloseHandle(handle: WinHandle) -> i32;
+}
+
+#[cfg(windows)]
+fn map_bytes(file: &File, size: u64) -> io::Result<MappedFile> {
+    use std::os::windows::io::AsRawHandle;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+    let mapping = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle() as WinHandle,
+            std::ptr::null_mut(),
+            PAGE_READONLY,
+            (size >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    if mapping.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size as usize) };
+    if view.is_null() {
+        unsafe {
+            CloseHandle(mapping);
+        }
+        return Err(io::Error::last_os_error());
+    }
+    Ok(MappedFile {
+        ptr: view.cast::<u8>(),
+        len: size as usize,
+        mapping,
+        fallback: Vec::new(),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn map_bytes(file: &File, _size: u64) -> io::Result<MappedFile> {
+    let mut data = Vec::new();
+    let mut file = file.try_clone()?;
+    file.read_to_end(&mut data)?;
+    Ok(MappedFile {
+        ptr: std::ptr::null(),
+        len: 0,
+        fallback: data,
+    })
+}
+
+/// Blood `read_window_start`: where ripgrep's 64 KiB read buffer starts when
+/// the byte at `at` is read into it. `peek` is true when the first read is
+/// the 3-byte BOM peek.
+pub fn read_window_start(data: &[u8], at: usize, peek: bool) -> usize {
+    let mut cap = READ_BLOCK;
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut first = peek;
+    loop {
+        if end.saturating_sub(start) == cap {
+            cap = cap.saturating_mul(3);
+        }
+        let next = if first { 3 } else { start.saturating_add(cap) };
+        first = false;
+        if next > at {
+            return start;
+        }
+        let prefix_end = next.min(data.len());
+        let lt = last_line_end_from(&data[..prefix_end], end.min(prefix_end));
+        end = prefix_end;
+        if lt > 0 {
+            start = lt;
+        }
+        if prefix_end >= data.len() {
+            return start;
+        }
+    }
+}
+
+fn last_line_end_from(data: &[u8], from: usize) -> usize {
+    if from >= data.len() {
+        return 0;
+    }
+    match memchr::memrchr(b'\n', &data[from..]) {
+        Some(i) => from + i + 1,
+        None => 0,
+    }
 }
 
 pub fn resolve_mmap(mode: crate::cli::MmapMode, paths: &[String]) -> crate::cli::MmapMode {
@@ -203,7 +411,24 @@ pub fn load_opened(
             break;
         }
         if check_binary && memchr::memchr(0, &buf[prev..]).is_some() {
-            return Ok(LoadKind::Binary);
+            // A NUL past the first 64 KiB is a late NUL: keep the bytes so
+            // the searcher can follow Blood `finish_late_nul` instead of
+            // treating the whole file as an early binary skip.
+            let live = if size > 0 { size } else { file_size(file).unwrap_or(buf.len() as u64) };
+            if live >= whole_max || buf.len() as u64 >= whole_max {
+                return Ok(LoadKind::Huge { size: live.max(buf.len() as u64) });
+            }
+            // Finish the rest of a medium file so late-NUL can see the map.
+            loop {
+                if size > 0 && buf.len() as u64 >= size {
+                    break;
+                }
+                let got = read_append(file, buf, READ_BLOCK)?;
+                if got == 0 {
+                    break;
+                }
+            }
+            return Ok(LoadKind::Whole);
         }
         if buf.len() as u64 >= whole_max {
             let live = if size > 0 { size } else { file_size(file).unwrap_or(buf.len() as u64) };

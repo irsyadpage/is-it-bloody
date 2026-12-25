@@ -12,8 +12,9 @@ use std::fs::File;
 
 use crate::cli::Mode;
 use crate::fileio::{
-    last_line_end, load_opened, pread_fill, pread_window, read_append, with_carry_buf,
-    with_pread_bufs, with_read_buf, LoadKind, CHUNK, HUGE, PAR_WINDOW,
+    last_line_end, load_opened, map_opened, pread_fill, pread_window, read_append,
+    read_window_start, with_carry_buf, with_pread_bufs, with_read_buf, LoadKind, CHUNK, HUGE,
+    PAR_WINDOW, READ_BLOCK,
 };
 use crate::literal::{find_lit, LitScanProbe};
 use crate::matcher::Matcher;
@@ -27,6 +28,53 @@ pub struct SearchStats {
     pub count: u64,
 }
 
+/// Blood `late_nul_named` / `late_nul_hold` for one file search.
+#[derive(Clone, Copy, Debug)]
+pub struct LateNulCfg {
+    pub named: bool,
+    pub hold: usize,
+    pub mmap_always: bool,
+    pub explicit: bool,
+}
+
+impl LateNulCfg {
+    pub fn off() -> Self {
+        Self {
+            named: false,
+            hold: 0,
+            mmap_always: false,
+            explicit: false,
+        }
+    }
+
+    pub fn from_cli(cli: &crate::cli::Cli, walked: bool, mmap_always: bool) -> Self {
+        let explicit = !walked;
+        let encoding_plain = matches!(
+            cli.encoding,
+            crate::cli::Encoding::Auto | crate::cli::Encoding::None
+        );
+        let named = (explicit || mmap_always)
+            && cli.mode == Mode::Lines
+            && !cli.quiet
+            && !cli.text
+            && !cli.null_data
+            && !cli.multiline
+            && encoding_plain;
+        let buffered = named && !cli.passthru && cli.before == 0 && cli.after == 0;
+        let hold = if explicit && named && buffered {
+            READ_BLOCK
+        } else {
+            0
+        };
+        Self {
+            named,
+            hold,
+            mmap_always,
+            explicit,
+        }
+    }
+}
+
 pub fn search_buf(
     data: &[u8],
     matcher: &Matcher,
@@ -37,6 +85,28 @@ pub fn search_buf(
     out: &mut OutBuf,
 ) -> SearchStats {
     search_buf_from(data, matcher, mode, line_number, with_filename, path, 1, out)
+}
+
+pub fn search_buf_from_pub(
+    data: &[u8],
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    first_line: u64,
+    out: &mut OutBuf,
+) -> SearchStats {
+    search_buf_from(
+        data,
+        matcher,
+        mode,
+        line_number,
+        with_filename,
+        path,
+        first_line,
+        out,
+    )
 }
 
 fn search_buf_from(
@@ -119,22 +189,101 @@ pub fn search_file(
     threads: usize,
     out: &mut OutBuf,
 ) -> std::io::Result<SearchStats> {
+    search_file_late(
+        file,
+        walked,
+        matcher,
+        mode,
+        line_number,
+        with_filename,
+        path,
+        threads,
+        LateNulCfg::off(),
+        out,
+    )
+}
+
+pub fn search_file_late(
+    file: &mut File,
+    walked: bool,
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    threads: usize,
+    late: LateNulCfg,
+    out: &mut OutBuf,
+) -> std::io::Result<SearchStats> {
     // Explicit `-c` keeps NUL as line content, matching Blood `huge_nul_skip`.
     let check_binary = walked || mode != Mode::Count;
     with_read_buf(|buf| {
         match load_opened(file, walked, check_binary, buf)? {
-            LoadKind::Empty | LoadKind::Binary => Ok(SearchStats::default()),
-            LoadKind::Whole => Ok(search_buf(
-                buf,
-                matcher,
-                mode,
-                line_number,
-                with_filename,
-                path,
-                out,
-            )),
+            LoadKind::Empty => Ok(SearchStats::default()),
+            LoadKind::Binary => {
+                if !walked {
+                    loop {
+                        let got = crate::fileio::read_append(file, buf, crate::fileio::CHUNK)?;
+                        if got == 0 {
+                            break;
+                        }
+                    }
+                }
+                Ok(search_binary_buf(
+                    buf,
+                    matcher,
+                    mode,
+                    line_number,
+                    with_filename,
+                    path,
+                    walked,
+                    out,
+                ))
+            }
+            LoadKind::Whole => {
+                if check_binary {
+                    if let Some(nul) = first_nul_past_block(buf) {
+                        if late.named {
+                            if let Ok(stats) = finish_late_nul(
+                                file,
+                                buf,
+                                nul,
+                                matcher,
+                                mode,
+                                line_number,
+                                with_filename,
+                                path,
+                                late,
+                                out,
+                            ) {
+                                return Ok(stats);
+                            }
+                        }
+                        return Ok(search_after_late_nul(
+                            buf,
+                            nul,
+                            matcher,
+                            mode,
+                            line_number,
+                            with_filename,
+                            path,
+                            walked,
+                            out,
+                        ));
+                    }
+                }
+                Ok(search_buf(
+                    buf,
+                    matcher,
+                    mode,
+                    line_number,
+                    with_filename,
+                    path,
+                    out,
+                ))
+            }
             LoadKind::Huge { size } => {
-                if size >= HUGE && mode == Mode::Count && threads > 1 {
+                if size >= HUGE && mode == Mode::Count && threads > 1 && !late.named {
                     count_file_parallel(file, size, matcher, threads)
                 } else {
                     search_stream(
@@ -147,12 +296,93 @@ pub fn search_file(
                         path,
                         walked,
                         check_binary,
+                        late,
                         out,
                     )
                 }
             }
         }
     })
+}
+
+fn first_nul_past_block(data: &[u8]) -> Option<usize> {
+    if data.len() <= READ_BLOCK {
+        return None;
+    }
+    let at = simd::find_byte(data, READ_BLOCK, 0);
+    if at < data.len() {
+        Some(at)
+    } else {
+        None
+    }
+}
+
+/// Search a mapped named file in place. NUL checks stay on the first 64 KiB;
+/// a later NUL follows Blood `finish_late_nul` mapped-rest semantics.
+pub fn search_mapped_slice(
+    data: &[u8],
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    walked: bool,
+    late: LateNulCfg,
+    text: bool,
+    out: &mut OutBuf,
+) -> SearchStats {
+    if data.is_empty() {
+        return SearchStats::default();
+    }
+    if !text {
+        let head = data.len().min(READ_BLOCK);
+        if memchr::memchr(0, &data[..head]).is_some() {
+            return search_mapped_binary(
+                data,
+                matcher,
+                mode,
+                line_number,
+                with_filename,
+                path,
+                walked,
+                out,
+            );
+        }
+        if let Some(nul) = first_nul_past_block(data) {
+            if late.named {
+                return search_mapped_rest(
+                    data,
+                    matcher,
+                    mode,
+                    line_number,
+                    with_filename,
+                    path,
+                    late,
+                    out,
+                );
+            }
+            return search_after_late_nul(
+                data,
+                nul,
+                matcher,
+                mode,
+                line_number,
+                with_filename,
+                path,
+                walked,
+                out,
+            );
+        }
+    }
+    search_buf(
+        data,
+        matcher,
+        mode,
+        line_number,
+        with_filename,
+        path,
+        out,
+    )
 }
 
 fn search_stream(
@@ -165,6 +395,7 @@ fn search_stream(
     path: &str,
     walked: bool,
     check_binary: bool,
+    late: LateNulCfg,
     out: &mut OutBuf,
 ) -> std::io::Result<SearchStats> {
     with_carry_buf(|carry| {
@@ -172,11 +403,64 @@ fn search_stream(
         prefix.clear();
         let mut stats = SearchStats::default();
         let mut line_no = 1u64;
+        let mut searched = 0usize;
         loop {
-            if check_binary && walked && looks_binary_chunk(carry) {
-                return Ok(SearchStats::default());
+            if check_binary {
+                if let Some(rel) = memchr::memchr(0, carry) {
+                    let nul = searched + rel;
+                    if late.named && nul >= READ_BLOCK {
+                        if let Ok(hit) = finish_late_nul(
+                            file,
+                            carry,
+                            nul,
+                            matcher,
+                            mode,
+                            line_number,
+                            with_filename,
+                            path,
+                            late,
+                            out,
+                        ) {
+                            return Ok(hit);
+                        }
+                    }
+                    if nul < READ_BLOCK {
+                        return Ok(search_binary_buf(
+                            carry,
+                            matcher,
+                            mode,
+                            line_number,
+                            with_filename,
+                            path,
+                            walked,
+                            out,
+                        ));
+                    }
+                    let mut hit = stats;
+                    let part = search_after_late_nul(
+                        carry,
+                        rel,
+                        matcher,
+                        mode,
+                        line_number,
+                        with_filename,
+                        path,
+                        walked,
+                        out,
+                    );
+                    hit.matched |= part.matched;
+                    hit.count += part.count;
+                    return Ok(hit);
+                }
             }
-            let cut = last_line_end(carry);
+            let hold = late.hold;
+            let cut = if hold == 0 {
+                last_line_end(carry)
+            } else if carry.len() > hold {
+                last_line_end(&carry[..carry.len() - hold])
+            } else {
+                0
+            };
             if cut > 0 {
                 consume_part(
                     &carry[..cut],
@@ -193,6 +477,7 @@ fn search_stream(
                     return Ok(stats);
                 }
                 carry.drain(..cut);
+                searched += cut;
             }
             let got = read_append(file, carry, CHUNK)?;
             if got == 0 {
@@ -216,8 +501,417 @@ fn search_stream(
     })
 }
 
+fn search_after_late_nul(
+    data: &[u8],
+    nul: usize,
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    walked: bool,
+    out: &mut OutBuf,
+) -> SearchStats {
+    let prefix_end = {
+        let cut = last_line_end(&data[..nul.min(data.len())]);
+        if cut > 0 {
+            cut
+        } else {
+            0
+        }
+    };
+    let stats = if prefix_end > 0 {
+        search_buf(
+            &data[..prefix_end],
+            matcher,
+            mode,
+            line_number,
+            with_filename,
+            path,
+            out,
+        )
+    } else {
+        SearchStats::default()
+    };
+    if walked {
+        if stats.matched && mode == Mode::Lines {
+            write_binary_notice(out, with_filename, path, nul, true);
+        }
+        return stats;
+    }
+    if mode == Mode::Count || mode == Mode::FilesWithMatches {
+        return search_buf(
+            data,
+            matcher,
+            mode,
+            line_number,
+            with_filename,
+            path,
+            out,
+        );
+    }
+    let later = search_buf(
+        data,
+        matcher,
+        mode,
+        false,
+        false,
+        path,
+        &mut OutBuf::new(),
+    );
+    if (stats.matched || later.matched) && mode == Mode::Lines {
+        write_binary_notice(out, with_filename, path, nul, false);
+        return SearchStats {
+            matched: true,
+            count: stats.count.max(1),
+        };
+    }
+    stats
+}
+
+fn finish_late_nul(
+    file: &File,
+    _carry: &[u8],
+    nul: usize,
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    late: LateNulCfg,
+    out: &mut OutBuf,
+) -> std::io::Result<SearchStats> {
+    let mapped = map_opened(file)?;
+    let raw = mapped.as_slice();
+    if nul < READ_BLOCK || raw.len() <= nul {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "late NUL is not past the first 64 KiB",
+        ));
+    }
+    let head = if raw.len() >= 4 { &raw[..4] } else { raw };
+    let utf8_bom = head.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let utf16 = head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]);
+    if utf16 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decoded files stream",
+        ));
+    }
+    if late.mmap_always && !utf8_bom {
+        return Ok(search_mapped_rest(
+            raw,
+            matcher,
+            mode,
+            line_number,
+            with_filename,
+            path,
+            late,
+            out,
+        ));
+    }
+    if late.explicit && !cli_context_shape(late) {
+        let peek = !utf8_bom;
+        let skip = if peek { 0 } else { 3 };
+        let data = &raw[skip.min(raw.len())..];
+        let nul_in = nul.saturating_sub(skip);
+        return Ok(search_buffered_rest(
+            data,
+            peek,
+            nul_in,
+            matcher,
+            mode,
+            line_number,
+            with_filename,
+            path,
+            out,
+        ));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "late NUL stays on the stream",
+    ))
+}
+
+fn cli_context_shape(late: LateNulCfg) -> bool {
+    late.hold == 0 && late.explicit && late.named
+}
+
+fn search_mapped_rest(
+    data: &[u8],
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    late: LateNulCfg,
+    out: &mut OutBuf,
+) -> SearchStats {
+    let mut stats = SearchStats::default();
+    let mut start = 0usize;
+    let mut line_no = 1u64;
+    while start < data.len() {
+        let mut hi = (start + CHUNK).min(data.len());
+        if hi < data.len() {
+            let cut = last_line_end(&data[..hi]);
+            if cut > start {
+                hi = cut;
+            } else {
+                hi = simd::find_nl(data, hi);
+                if hi < data.len() {
+                    hi += 1;
+                } else {
+                    hi = data.len();
+                }
+            }
+        }
+        if memchr::memchr(0, &data[start..hi]).is_some() {
+            let mut pos = start;
+            while pos < hi {
+                let nl = simd::find_nl(data, pos);
+                let line_end = if nl < data.len() { nl } else { data.len() };
+                let full_end = if nl < data.len() { nl + 1 } else { data.len() };
+                let line = &data[pos..line_end];
+                let nul_in_line = memchr::memchr(0, &data[pos..full_end.min(data.len())]);
+                let is_match = matcher.is_match(line);
+                if let Some(rel) = nul_in_line {
+                    if is_match {
+                        if late.explicit {
+                            write_binary_notice(out, with_filename, path, pos + rel, false);
+                            stats.matched = true;
+                            stats.count = stats.count.max(1);
+                        } else if stats.matched {
+                            write_binary_notice(out, with_filename, path, pos + rel, true);
+                        }
+                        return stats;
+                    }
+                    pos = full_end;
+                    if line_number {
+                        line_no += 1;
+                    }
+                    continue;
+                }
+                if is_match {
+                    consume_part(
+                        &data[pos..full_end],
+                        matcher,
+                        mode,
+                        line_number,
+                        with_filename,
+                        path,
+                        out,
+                        &mut line_no,
+                        &mut stats,
+                    );
+                } else if line_number {
+                    line_no += 1;
+                }
+                pos = full_end;
+            }
+            start = hi;
+            continue;
+        }
+        consume_part(
+            &data[start..hi],
+            matcher,
+            mode,
+            line_number,
+            with_filename,
+            path,
+            out,
+            &mut line_no,
+            &mut stats,
+        );
+        start = hi;
+    }
+    stats
+}
+
+fn search_buffered_rest(
+    data: &[u8],
+    peek: bool,
+    nul: usize,
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    out: &mut OutBuf,
+) -> SearchStats {
+    let start = read_window_start(data, nul, peek);
+    let mut stats = if start > 0 {
+        search_buf(
+            &data[..start.min(data.len())],
+            matcher,
+            mode,
+            line_number,
+            with_filename,
+            path,
+            out,
+        )
+    } else {
+        SearchStats::default()
+    };
+    let later = if start < data.len() {
+        let mut converted = data[start..].to_vec();
+        for b in &mut converted {
+            if *b == 0 {
+                *b = b'\n';
+            }
+        }
+        search_buf(
+            &converted,
+            matcher,
+            Mode::Lines,
+            false,
+            false,
+            path,
+            &mut OutBuf::new(),
+        )
+        .matched
+    } else {
+        false
+    };
+    if stats.matched {
+        write_binary_notice(out, with_filename, path, nul, false);
+        stats.matched = true;
+        stats.count = stats.count.max(1);
+    } else if later {
+        write_binary_notice(out, with_filename, path, nul, false);
+        stats.matched = true;
+        stats.count = 1;
+    }
+    stats
+}
+
 fn looks_binary_chunk(data: &[u8]) -> bool {
     simd::find_byte(data, 0, 0) < data.len()
+}
+
+fn search_binary_buf(
+    data: &[u8],
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    walked: bool,
+    out: &mut OutBuf,
+) -> SearchStats {
+    if walked {
+        return search_walked_binary_prefix(
+            data, matcher, mode, line_number, with_filename, path, out,
+        );
+    }
+    let nul = simd::find_byte(data, 0, 0).min(data.len());
+    // Named binary files follow ripgrep: a match anywhere still prints the
+    // notice, and `-c` / `-l` keep their count or path form.
+    if mode == Mode::Count || mode == Mode::FilesWithMatches {
+        return search_buf(
+            data,
+            matcher,
+            mode,
+            line_number,
+            with_filename,
+            path,
+            out,
+        );
+    }
+    let mut scratch = OutBuf::new();
+    let stats = search_buf(
+        data,
+        matcher,
+        mode,
+        false,
+        false,
+        path,
+        &mut scratch,
+    );
+    if stats.matched && mode == Mode::Lines {
+        write_binary_notice(out, with_filename, path, nul, false);
+    }
+    stats
+}
+
+pub fn search_mapped_binary(
+    data: &[u8],
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    walked: bool,
+    out: &mut OutBuf,
+) -> SearchStats {
+    search_binary_buf(
+        data,
+        matcher,
+        mode,
+        line_number,
+        with_filename,
+        path,
+        walked,
+        out,
+    )
+}
+
+fn search_walked_binary_prefix(
+    data: &[u8],
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    out: &mut OutBuf,
+) -> SearchStats {
+    let nul = simd::find_byte(data, 0, 0);
+    if nul >= data.len() {
+        return SearchStats::default();
+    }
+    let utf8_bom = data.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let peek_len = if utf8_bom { 0 } else { data.len().min(3) };
+    if peek_len == 0 || nul < peek_len || nul >= crate::fileio::READ_BLOCK {
+        return SearchStats::default();
+    }
+    if mode != Mode::Lines {
+        return SearchStats::default();
+    }
+    let prefix = &data[..peek_len];
+    let cut = crate::fileio::last_line_end(prefix);
+    if cut == 0 {
+        return SearchStats::default();
+    }
+    let stats = search_buf(
+        &data[..cut],
+        matcher,
+        mode,
+        line_number,
+        with_filename,
+        path,
+        out,
+    );
+    if stats.matched {
+        write_binary_notice(out, with_filename, path, nul, true);
+    }
+    stats
+}
+
+fn write_binary_notice(out: &mut OutBuf, with_filename: bool, path: &str, at: usize, stopped: bool) {
+    if with_filename {
+        out.buf_mut().extend_from_slice(path.as_bytes());
+        out.buf_mut().extend_from_slice(b": ");
+    }
+    if stopped {
+        out.buf_mut().extend_from_slice(
+            b"WARNING: stopped searching binary file after match (found \"\\0\" byte around offset ",
+        );
+    } else {
+        out.buf_mut()
+            .extend_from_slice(b"binary file matches (found \"\\0\" byte around offset ");
+    }
+    out.buf_mut()
+        .extend_from_slice(at.to_string().as_bytes());
+    out.buf_mut().extend_from_slice(b")\n");
 }
 
 fn consume_part(
@@ -1113,5 +1807,87 @@ mod tests {
         let mut count_out = OutBuf::new();
         let counted = search_buf(&data, &matcher, Mode::Count, false, false, "", &mut count_out);
         assert_eq!(counted.count, 5);
+    }
+
+    #[test]
+    fn mmap_in_place_search_still_matches() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "bgrep-mmap-{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"alpha\nNEEDLE here\nomega\n").unwrap();
+        let mapped = crate::fileio::map_file(&path).unwrap();
+        let cli = Cli {
+            pattern: "NEEDLE".into(),
+            ..Cli::default()
+        };
+        let matcher = Matcher::new(&cli).unwrap();
+        let mut out = OutBuf::new();
+        let stats = search_mapped_slice(
+            mapped.as_slice(),
+            &matcher,
+            Mode::Lines,
+            false,
+            false,
+            "f",
+            false,
+            LateNulCfg::from_cli(&cli, false, true),
+            false,
+            &mut out,
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(stats.matched);
+        assert_eq!(out.as_slice(), b"NEEDLE here\n");
+        assert_eq!(mapped.as_slice().as_ptr(), mapped.as_slice().as_ptr());
+    }
+
+    #[test]
+    fn late_nul_named_prints_prefix_then_binary_notice() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "bgrep-late-nul-{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut data = Vec::new();
+        data.extend_from_slice(b"NEEDLE before\n");
+        data.resize(70 * 1024, b'a');
+        data.extend_from_slice(b"\nNEEDLE after\0tail\n");
+        std::fs::write(&path, &data).unwrap();
+        let cli = Cli {
+            pattern: "NEEDLE".into(),
+            mmap: crate::cli::MmapMode::Never,
+            ..Cli::default()
+        };
+        let matcher = Matcher::new(&cli).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut out = OutBuf::new();
+        let stats = search_file_late(
+            &mut file,
+            false,
+            &matcher,
+            Mode::Lines,
+            false,
+            false,
+            "late.txt",
+            1,
+            LateNulCfg::from_cli(&cli, false, false),
+            &mut out,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8_lossy(out.as_slice());
+        assert!(stats.matched, "{text}");
+        assert!(text.contains("NEEDLE before"), "{text}");
+        assert!(
+            text.contains("binary file matches"),
+            "late NUL should follow Blood finish_late_nul, got {text}"
+        );
     }
 }

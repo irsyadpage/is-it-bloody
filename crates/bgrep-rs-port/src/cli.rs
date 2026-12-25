@@ -259,6 +259,7 @@ pub struct Cli {
     pub line_buffered: bool,
     pub glob_case_insensitive: bool,
     pub unrestricted: u8,
+    pub used_stdin_patterns: bool,
 }
 
 impl Cli {
@@ -695,12 +696,24 @@ impl Cli {
             }
         }
 
+        let mut used_stdin_patterns = false;
         for file in &pattern_files {
-            let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            let raw = if file == "-" {
+                used_stdin_patterns = true;
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+                    .map_err(|e| format!("<stdin>: {e}"))?;
+                buf
+            } else {
+                std::fs::read(file).map_err(|e| format!("{file}: {e}"))?
+            };
+            let text = String::from_utf8(raw)
+                .map_err(|_| format!("{file}: found invalid UTF-8 in pattern"))?;
             for line in text.lines() {
-                extra_patterns.push(line.to_string());
+                extra_patterns.push(line.trim_end_matches('\r').to_string());
             }
         }
+        cli.used_stdin_patterns = used_stdin_patterns;
 
         if cli.help || cli.version || cli.type_list {
             return Ok(cli);
@@ -834,6 +847,7 @@ impl Cli {
             line_buffered: false,
             glob_case_insensitive: false,
             unrestricted: 0,
+            used_stdin_patterns: false,
         }
     }
 
@@ -875,7 +889,7 @@ impl Cli {
         match self.color {
             ColorWhen::Always => true,
             ColorWhen::Never => false,
-            ColorWhen::Auto => stdout_is_tty(),
+            ColorWhen::Auto => color_auto_on(),
         }
     }
 }
@@ -1012,6 +1026,28 @@ fn parse_engine(val: &str) -> Result<EngineKind, String> {
 fn stdout_is_tty() -> bool {
     use std::io::IsTerminal;
     std::io::stdout().is_terminal()
+}
+
+fn color_auto_on() -> bool {
+    if !stdout_is_tty() {
+        return false;
+    }
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if std::env::var("CLICOLOR").ok().as_deref() == Some("0") {
+        return false;
+    }
+    match std::env::var("TERM") {
+        Ok(term) if term == "dumb" => false,
+        Ok(_) => true,
+        Err(_) => cfg!(windows),
+    }
+}
+
+pub fn stdin_is_readable() -> bool {
+    use std::io::IsTerminal;
+    !std::io::stdin().is_terminal()
 }
 
 fn parse_hyperlink(val: &str) -> Result<bool, String> {

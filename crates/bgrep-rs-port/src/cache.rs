@@ -518,19 +518,8 @@ fn file_key_from_meta(path: &Path, meta: &fs::Metadata) -> io::Result<FileKey> {
 #[cfg(windows)]
 fn windows_file_key(path: &Path, meta: &fs::Metadata) -> io::Result<FileKey> {
     use std::os::windows::fs::MetadataExt;
-    use std::os::windows::io::AsRawHandle;
 
-    let file = open_for_id(path)?;
-    let mut info = WinByHandleFileInformation::default();
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    let (dev, ino) = if ok != 0 {
-        (
-            info.volume_serial as u64,
-            ((info.file_index_high as u64) << 32) | info.file_index_low as u64,
-        )
-    } else {
-        (0, 0)
-    };
+    let (dev, ino) = crate::winfs::volume_and_index(path).unwrap_or((0, 0));
     // FILETIME is 100ns ticks since 1601. Convert last-write / creation to Unix ns.
     let mtime = filetime_to_unix_ns(meta.last_write_time());
     let ctime = filetime_to_unix_ns(meta.creation_time());
@@ -545,51 +534,9 @@ fn windows_file_key(path: &Path, meta: &fs::Metadata) -> io::Result<FileKey> {
 }
 
 #[cfg(windows)]
-fn open_for_id(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-}
-
-#[cfg(windows)]
 fn filetime_to_unix_ns(ft: u64) -> u64 {
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
     ft.saturating_sub(EPOCH_DIFF).saturating_mul(100)
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct WinFileTime {
-    low: u32,
-    high: u32,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct WinByHandleFileInformation {
-    attributes: u32,
-    creation: WinFileTime,
-    access: WinFileTime,
-    write: WinFileTime,
-    volume_serial: u32,
-    size_high: u32,
-    size_low: u32,
-    links: u32,
-    file_index_high: u32,
-    file_index_low: u32,
-}
-
-#[cfg(windows)]
-extern "system" {
-    fn GetFileInformationByHandle(
-        handle: std::os::windows::io::RawHandle,
-        info: *mut WinByHandleFileInformation,
-    ) -> i32;
 }
 
 fn load_generation(state: &CacheState) -> Option<Loaded> {

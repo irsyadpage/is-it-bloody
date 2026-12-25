@@ -32,9 +32,9 @@ The close port follows Blood `bgrep`'s strategy for the benchmarked job:
 - the Blood `cli.blood` flag surface, with default piped stdout still matching ripgrep
 - matching with the port's own DFA, Pike, and PCRE engines
 
-It does not memory-map the 50 MB log. That is why its peak RSS on those rows is close to Blood `bgrep`, not to `rg`.
+A serial explicit huge file is memory-mapped when Blood's mmap policy says Always. A multi-thread count of the same file keeps parallel `pread`. That is why the one-thread log rows now sit near 50 MiB resident, while the multi-thread `ERROR` count stays near 4.5 MiB.
 
-Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Windows still lists directories with `read_dir`, because that platform has no `openat` or `getdents`. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
+Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. The regex engines cover the Blood surface used by the published workloads and extra flags; they are not a copy of every Blood Pike, PCRE, UCD, or Teddy table. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
 
 ## Fast implementation: `bgrep-rs`
 

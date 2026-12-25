@@ -35,9 +35,19 @@ static GIT_CACHE: Mutex<Option<HashMap<PathBuf, Option<PathBuf>>>> = Mutex::new(
 static PLAIN_CACHE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
 static GLOBAL_RULES: Mutex<Option<Vec<Rule>>> = Mutex::new(None);
 
+#[allow(dead_code)]
 pub fn skip_walk_entry(parent: &Path, name: &OsStr, is_dir: bool, cli: &Cli) -> bool {
-    let name_str = name.to_string_lossy();
-    if !cli.hidden && name_str.starts_with('.') {
+    skip_walk_entry_hidden(parent, name, is_dir, cli, name.to_string_lossy().starts_with('.'))
+}
+
+pub fn skip_walk_entry_hidden(
+    parent: &Path,
+    name: &OsStr,
+    is_dir: bool,
+    cli: &Cli,
+    hidden: bool,
+) -> bool {
+    if !cli.hidden && hidden {
         return true;
     }
     if extra_ignore_hit(&parent.join(name), is_dir, cli) {

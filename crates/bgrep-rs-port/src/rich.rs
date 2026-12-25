@@ -15,6 +15,7 @@ pub struct RunStats {
     pub files_searched: u64,
     pub files_matched: u64,
     pub bytes_searched: u64,
+    pub started: Option<std::time::Instant>,
 }
 
 pub fn search_rich(
@@ -29,6 +30,7 @@ pub fn search_rich(
 ) -> bool {
     stats.files_searched += 1;
     stats.bytes_searched += data.len() as u64;
+    stats.started = Some(std::time::Instant::now());
     let shown = display_path(path, cli);
     if let Some(nul) = first_nul(data) {
         if !cli.text && !cli.null_data {
@@ -264,7 +266,20 @@ fn print_lines(
     for &i in &matched_idx {
         let line = &lines[i];
         stats.matched_lines += 1;
-        if cli.only_matching || cli.replace.is_some() || cli.vimgrep {
+        if cli.json {
+            stats.matches += matcher.find_all_spans(line.body).len() as u64;
+            if !cli.quiet {
+                write_json_match(
+                    out,
+                    path,
+                    line.line_no,
+                    line.start as u64,
+                    line.body,
+                    matcher,
+                    cli.replace.as_deref(),
+                );
+            }
+        } else if cli.only_matching || cli.replace.is_some() || cli.vimgrep {
             let spans = matcher.find_all_spans(line.body);
             for span in spans {
                 stats.matches += 1;
@@ -317,7 +332,7 @@ fn print_lines(
                     line.line_no,
                     1,
                     line.start as u64,
-                    &body,
+                    if cli.json { line.body } else { &body },
                 );
             }
         }
@@ -369,14 +384,30 @@ fn print_context(
                 stats.matched_lines += 1;
                 stats.matches += 1;
             }
-            write_plain_line(
-                out,
-                cli,
-                with_filename && cli.heading != Some(true),
-                path,
-                &lines[j],
-                !is_match,
-            );
+            if cli.json {
+                if is_match {
+                    write_json_match(
+                        out,
+                        path,
+                        lines[j].line_no,
+                        lines[j].start as u64,
+                        lines[j].body,
+                        matcher,
+                        cli.replace.as_deref(),
+                    );
+                } else {
+                    write_json_context(out, path, lines[j].line_no, lines[j].start as u64, lines[j].body);
+                }
+            } else {
+                write_plain_line(
+                    out,
+                    cli,
+                    with_filename && cli.heading != Some(true),
+                    path,
+                    &lines[j],
+                    !is_match,
+                );
+            }
         }
     }
 }
@@ -416,7 +447,15 @@ fn write_match_line(
     body: &[u8],
 ) {
     if cli.json {
-        write_json_match(out, path, line_no, offset, body);
+        write_json_match(
+            out,
+            path,
+            line_no,
+            offset,
+            body,
+            matcher,
+            cli.replace.as_deref(),
+        );
         return;
     }
     let mut line = body.to_vec();
@@ -540,17 +579,63 @@ fn write_binary_notice(out: &mut OutBuf, with_filename: bool, path: &str, at: us
 }
 
 fn write_json_begin(out: &mut OutBuf, path: &str) {
-    out.extend(br#"{"type":"begin","data":{"path":{"text":""#);
-    out.extend(path.as_bytes());
-    out.extend(b"\"}}}\n");
+    out.extend(br#"{"type":"begin","data":{"path":"#);
+    write_json_data(out, path.as_bytes());
+    out.extend(b"}}\n");
 }
 
-fn write_json_match(out: &mut OutBuf, path: &str, line_no: u64, offset: u64, body: &[u8]) {
-    out.extend(br#"{"type":"match","data":{"path":{"text":""#);
-    out.extend(path.as_bytes());
-    out.extend(br#""},"lines":{"text":""#);
-    out.extend(json_escape(body).as_bytes());
-    out.extend(br#"\n"},"line_number":"#);
+fn write_json_match(
+    out: &mut OutBuf,
+    path: &str,
+    line_no: u64,
+    offset: u64,
+    body: &[u8],
+    matcher: &Matcher,
+    replace: Option<&str>,
+) {
+    out.extend(br#"{"type":"match","data":{"path":"#);
+    write_json_data(out, path.as_bytes());
+    out.extend(br#","lines":"#);
+    let mut line = body.to_vec();
+    if !line.ends_with(&[b'\n']) {
+        line.push(b'\n');
+    }
+    write_json_data(out, &line);
+    out.extend(br#","line_number":"#);
+    out.extend(line_no.to_string().as_bytes());
+    out.extend(br#","absolute_offset":"#);
+    out.extend(offset.to_string().as_bytes());
+    out.extend(br#","submatches":["#);
+    let spans = matcher.find_all_spans(body);
+    let names = matcher.program().map(|p| p.names.as_slice()).unwrap_or(&[]);
+    for (i, span) in spans.iter().enumerate() {
+        if i > 0 {
+            out.push_byte(b',');
+        }
+        out.extend(br#"{"match":"#);
+        write_json_data(out, &body[span.start..span.end]);
+        if let Some(repl) = replace {
+            let expanded = expand_replace(repl, body, span, names);
+            out.extend(br#","replacement":"#);
+            write_json_data(out, &expanded);
+        }
+        out.extend(br#","start":"#);
+        out.extend(span.start.to_string().as_bytes());
+        out.extend(br#","end":"#);
+        out.extend(span.end.to_string().as_bytes());
+        out.push_byte(b'}');
+    }
+    out.extend(b"]}}\n");
+}
+
+fn write_json_context(out: &mut OutBuf, path: &str, line_no: u64, offset: u64, body: &[u8]) {
+    out.extend(br#"{"type":"context","data":{"path":"#);
+    write_json_data(out, path.as_bytes());
+    out.extend(br#","lines":"#);
+    let mut line = body.to_vec();
+    line.push(b'\n');
+    write_json_data(out, &line);
+    out.extend(br#","line_number":"#);
     out.extend(line_no.to_string().as_bytes());
     out.extend(br#","absolute_offset":"#);
     out.extend(offset.to_string().as_bytes());
@@ -559,11 +644,122 @@ fn write_json_match(out: &mut OutBuf, path: &str, line_no: u64, offset: u64, bod
 }
 
 fn write_json_end(out: &mut OutBuf, path: &str, stats: &RunStats) {
-    out.extend(br#"{"type":"end","data":{"path":{"text":""#);
-    out.extend(path.as_bytes());
-    out.extend(br#""},"stats":{"matches":"#);
+    out.extend(br#"{"type":"end","data":{"path":"#);
+    write_json_data(out, path.as_bytes());
+    out.extend(br#","binary_offset":null,"stats":{"elapsed":"#);
+    let elapsed = stats
+        .started
+        .map(elapsed_ns_since)
+        .unwrap_or(0);
+    push_json_duration(out, elapsed, false);
+    out.extend(br#","searches":1,"searches_with_match":"#);
+    out.extend(if stats.matched_lines > 0 || stats.matches > 0 {
+        b"1"
+    } else {
+        b"0"
+    });
+    out.extend(br#","bytes_searched":"#);
+    out.extend(stats.bytes_searched.to_string().as_bytes());
+    out.extend(br#","bytes_printed":0,"matched_lines":"#);
+    out.extend(stats.matched_lines.to_string().as_bytes());
+    out.extend(br#","matches":"#);
     out.extend(stats.matches.to_string().as_bytes());
     out.extend(b"}}}\n");
+}
+
+fn write_json_data(out: &mut OutBuf, data: &[u8]) {
+    if std::str::from_utf8(data).is_ok() {
+        out.extend(br#"{"text":""#);
+        out.extend(json_escape(data).as_bytes());
+        out.extend(br#""}"#);
+    } else {
+        out.extend(br#"{"bytes":""#);
+        out.extend(base64(data).as_bytes());
+        out.extend(br#""}"#);
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i];
+        let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+        out.push(T[(b0 >> 2) as usize] as char);
+        out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < data.len() {
+            out.push(T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < data.len() {
+            out.push(T[(b2 & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+pub fn elapsed_ns_since(start: std::time::Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
+}
+
+fn push_json_duration(out: &mut OutBuf, total_ns: u64, human_first: bool) {
+    let secs = total_ns / 1_000_000_000;
+    let nanos = total_ns % 1_000_000_000;
+    let human = format_stats_secs(total_ns);
+    if human_first {
+        out.extend(br#"{"human":""#);
+        out.extend(human.as_bytes());
+        out.extend(br#"s","nanos":"#);
+        out.extend(nanos.to_string().as_bytes());
+        out.extend(br#","secs":"#);
+        out.extend(secs.to_string().as_bytes());
+        out.push_byte(b'}');
+    } else {
+        out.extend(br#"{"secs":"#);
+        out.extend(secs.to_string().as_bytes());
+        out.extend(br#","nanos":"#);
+        out.extend(nanos.to_string().as_bytes());
+        out.extend(br#","human":""#);
+        out.extend(human.as_bytes());
+        out.extend(br#"s"}"#);
+    }
+}
+
+fn format_stats_secs(total_ns: u64) -> String {
+    let secs = total_ns / 1_000_000_000;
+    let nanos = total_ns % 1_000_000_000;
+    let usec_raw = (nanos + 500) / 1000;
+    let (h_secs, h_usec) = if usec_raw >= 1_000_000 {
+        (secs + 1, 0)
+    } else {
+        (secs, usec_raw)
+    };
+    format!("{h_secs}.{h_usec:06}")
+}
+
+pub fn write_json_summary(out: &mut OutBuf, stats: &RunStats, elapsed_ns: u64) {
+    out.extend(br#"{"data":{"elapsed_total":"#);
+    push_json_duration(out, elapsed_ns, true);
+    out.extend(br#","stats":{"bytes_printed":0,"bytes_searched":"#);
+    out.extend(stats.bytes_searched.to_string().as_bytes());
+    out.extend(br#","elapsed":"#);
+    push_json_duration(out, elapsed_ns, true);
+    out.extend(br#","matched_lines":"#);
+    out.extend(stats.matched_lines.to_string().as_bytes());
+    out.extend(br#","matches":"#);
+    out.extend(stats.matches.to_string().as_bytes());
+    out.extend(br#","searches":"#);
+    out.extend(stats.files_searched.to_string().as_bytes());
+    out.extend(br#","searches_with_match":"#);
+    out.extend(stats.files_matched.to_string().as_bytes());
+    out.extend(br#"}},"type":"summary"}"#);
+    out.push_byte(b'\n');
 }
 
 fn json_escape(body: &[u8]) -> String {
@@ -667,6 +863,27 @@ mod tests {
         let got = run(cli, b"hit\nmiss\n");
         assert!(got.contains("miss"));
         assert!(!got.contains("hit\n") || got.contains("miss"));
+    }
+
+    #[test]
+    fn json_replace_attaches_replacement_objects() {
+        let cli = Cli {
+            pattern: "foo".into(),
+            json: true,
+            replace: Some("bar".into()),
+            ..Cli::default()
+        };
+        let got = run(cli, b"foo\n");
+        assert!(
+            got.contains("\"replacement\":{\"text\":\"bar\"}"),
+            "expected replacement object, got {got}"
+        );
+        let mut summary = OutBuf::new();
+        write_json_summary(&mut summary, &RunStats::default(), 1_500_000_000);
+        let text = String::from_utf8_lossy(summary.as_slice());
+        assert!(text.contains("\"nanos\":500000000"), "{text}");
+        assert!(text.contains("\"secs\":1"), "{text}");
+        assert!(!text.contains("\"human\":\"0s\",\"nanos\":0"), "{text}");
     }
 
     #[test]

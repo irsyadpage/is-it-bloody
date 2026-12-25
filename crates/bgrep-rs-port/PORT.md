@@ -8,12 +8,38 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
 - File I/O: 64 KiB first read, skip the trailing EOF read when that read
   already returned a small regular file, 256 KiB streaming chunks, walked
   files larger than 256 KiB stream, explicit files of 2 MiB or more stream.
-  Thread-local reused buffers. `openat` on Unix. Windows still opens walked
-  files by path.
+  Thread-local reused buffers. `openat` on Unix. Windows opens walked files
+  with handle-relative `NtCreateFile` (`RootDirectory` = the open directory),
+  matching Blood's Windows PAL, and falls back to a path open if that fails.
 - Directory listing: on Unix, open a directory fd, read entries with
   `getdents64` (Linux) or `fdopendir`/`readdir` (other Unix), classify
-  children with `fstatat`, and open child directories with `openat`. Ignore,
-  glob, and type filtering stay in place. Windows lists with `read_dir`.
+  children with `fstatat`, and open child directories with `openat`. Windows
+  lists with `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`, the
+  same Blood Windows listing path, and falls back to `FindFirstFileW` /
+  `FindNextFileW`. `--one-file-system` compares volume serial on Windows and
+  `st_dev` on Unix. `-L` records `(dev, ino)` / volume+file-index identities
+  and skips a followed directory cycle. Hidden entries skip both dot names
+  and, on Windows, `FILE_ATTRIBUTE_HIDDEN`. Sequential, fused, and sorted
+  walks honor `--max-depth` and `--one-file-system`.
+- mmap: `--mmap` / `--no-mmap` / auto follow Blood `mmap_for_run`. Named
+  files map read-only (`mmap` / `CreateFileMappingW`+`MapViewOfFile`) and
+  search the mapped slice in place. The NUL window stays the first 64 KiB.
+  macOS never maps.
+- Late NUL: a named file whose first NUL sits past 64 KiB follows Blood
+  `late_nul_named`, `late_nul_hold`, `finish_late_nul`, and
+  `open_late_nul_map`. Explicit files hold back the last 64 KiB while
+  streaming, then replay Blood's mapped-rest or 64 KiB read-buffer roll
+  (`read_window_start`). `--mmap` uses mapped-rest printed-NUL stops.
+- Binary files: walked files with a NUL in the first 64 KiB stay skipped
+  unless a complete line sits in the 3-byte BOM peek, in which case those
+  lines print and a `WARNING: stopped searching binary file after match`
+  notice follows a hit. Named binary files print ripgrep's
+  `binary file matches` notice. `-c` on an explicit file still counts NULs
+  as line content. Walked files with a NUL past 64 KiB print the matching
+  prefix, then the stopped-after-match warning.
+- stdin: with no path operand, a non-TTY stdin is searched, matching Blood
+  `stdin_is_readable`. `-` is stdin. `-f -` reads patterns from stdin and
+  then does not treat that same stdin as the search input.
 - Literal search: Blood `LitScanProbe` pair offsets (`find_pair_offsets`),
   adaptive rare-byte scan then two-byte probe, `lit_holds` verification.
   `-c` uses a CountSink-style path: find the needle, skip to the next
@@ -68,17 +94,20 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
 - Suffix check: Blood `try_build_suffix_check` fixed-offset range test when
   there is a single leading hint and a plain suffix body.
 - Walk: `-j 1` searches while walking. Multi-thread unsorted walks run in
-  parallel. `--sort` / `--sortr` accept `path`, `modified`, `accessed`,
-  `created`, and `none`. `-L` follows symlinks. `-u` / `-uu` / `-uuu` stack
-  like Blood. `--max-filesize` and `--one-file-system` skip walked entries.
-  `.ignore` / `.rgignore` are applied. `.gitignore` is applied when a `.git`
-  entry is found at the path or an ancestor, matching `rg --require-git`.
-  `.git/info/exclude` and the global gitignore apply inside a repository.
-  Gitignore rules keep raw bytes, including non-UTF-8 names, and honor
-  `gitignore(5)` escapes (`\*`, `\#`, `\!`, escaped spaces, `\[`, ranges).
-  `--ignore-file`, `--no-ignore-parent`, and `--no-ignore-files` are wired.
-  `--no-ignore` turns ignore files off. Explicit file arguments are still
-  searched.
+  parallel and batch 64 files (2 under `-z`). `--sort path` batches 16
+  files and drains a sequence reorder sink with Blood's 192 KiB soft /
+  384 KiB hard caps. A large flat directory can stripe files of 16 MiB or
+  more into 8 MiB line-aligned ranges. `--sort` / `--sortr` accept `path`,
+  `modified`, `accessed`, `created`, and `none`. `-L` follows symlinks.
+  `-u` / `-uu` / `-uuu` stack like Blood. `--max-filesize` and
+  `--one-file-system` skip walked entries. `.ignore` / `.rgignore` are
+  applied. `.gitignore` is applied when a `.git` entry is found at the path
+  or an ancestor, matching `rg --require-git`. `.git/info/exclude` and the
+  global gitignore apply inside a repository. Gitignore rules keep raw
+  bytes, including non-UTF-8 names, and honor `gitignore(5)` escapes (`\*`,
+  `\#`, `\!`, escaped spaces, `\[`, ranges). `--ignore-file`,
+  `--no-ignore-parent`, and `--no-ignore-files` are wired. `--no-ignore`
+  turns ignore files off. Explicit file arguments are still searched.
 - Flags: the Blood `cli.blood` surface is accepted, including `-U`,
   `--multiline-dotall`, `--crlf`, `--null-data`, `-o`, `-r`, `-A`/`-B`/`-C`,
   `--passthru`, `--vimgrep`, `--column`, `-b`, `--heading`, `--trim`, `-M`,
@@ -88,8 +117,11 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   `--no-config`, `-f`, `-G`, `-T`, `--iglob`, `--type-add`, `--type-clear`,
   `--type-list`, `-a`, `--binary`, `-z`, `-E`, `--mmap`/`--no-mmap`, and
   `--cache`/`--no-cache`. Config files come from `BGREP_CONFIG_PATH`, then
-  `RIPGREP_CONFIG_PATH`, unless `--no-config` is present. Default piped
-  stdout stays ripgrep-compatible for the nine published workloads.
+  `RIPGREP_CONFIG_PATH`, unless `--no-config` is present. `--color=auto`
+  follows Blood: a pipe never colors; a TTY colors only when `NO_COLOR` is
+  unset, `CLICOLOR` is not `0`, and `TERM` is not `dumb` (unset `TERM` stays
+  enabled on Windows). Default piped stdout stays ripgrep-compatible for the
+  nine published workloads.
 - Output: ripgrep-compatible piped lines. A single file omits the path.
   Directory search prints `path:` or `path:line:`. `-c` prints `path:count`.
   Binary files that match print ripgrep's `binary file matches` notice
@@ -98,22 +130,24 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   painted with the `--colors` specs (defaults: magenta path, green line,
   bold red match). `--hyperlink-format` wraps paths in OSC-8 `file://`
   links when color is on. Piped default stays uncolored, matching `rg`.
+  `--json` writes `begin` / `match` / `context` / `end` records with
+  `submatches`, `-r` `replacement` objects, real elapsed timings, then a
+  trailing `summary` record.
 - `-E` encodings: auto, none, utf-8, utf-16, utf-16le, utf-16be, latin1,
   windows-1252.
-- `-z`: gzip and zstd decode in process; bzip2, xz, lz4, and compress use
-  the same system tools Blood falls back to.
-- mmap policy: `--mmap` / `--no-mmap` / auto follow Blood `mmap_for_run`
-  (auto maps only when every root is a regular file and there are at most
-  10 of them; macOS never maps). Named-file NUL checks stay on the first
-  64 KiB. The nine workloads keep the previous default read path and
-  stdout.
+- `-z`: gzip and zstd decode in process and hand the searcher 64 KiB
+  chunks. bzip2, xz, lz4, and compress spawn the same system tools Blood
+  falls back to on Unix. On Windows a walked archive of those formats
+  reports `ToolRequired` instead of spawning.
 - `--cache` / `BGREP_CACHE=1`: Blood `TFRGBGC2` on-disk snapshot with
   inode-keyed 64-byte rows, trigram follower slots, racy-git checks on
   `(dev, ino, mtime_ns, ctime_ns, size)`, and optional `DSN3` directory
   snapshots. A skip happens only when live metadata still matches and a
   required trigram is absent. Default remains off, matching Blood.
   Cache files live under `BGREP_CACHE_DIR`, else `XDG_CACHE_HOME/bgrep`,
-  else `~/.cache/bgrep`, named `fragments-<dev>-<ino>.v2.bin`.
+  else `~/.cache/bgrep`, named `fragments-<dev>-<ino>.v2.bin`. On Windows
+  the same layout stores volume serial as `dev`, file index as `ino`,
+  last-write time as mtime, and creation time as ctime.
 - Parallel `pread` counts on files of 2 MiB or more use reused 256 KiB
   windows. A complete window is counted in place; only a leftover partial
   line is copied.
@@ -125,8 +159,10 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
 
 ## Still unfinished
 
-- Windows has no `openat` / `getdents` / Unix `dev`+`ino`+`ctime`. Directory
-  listing and walked-file opens stay on `read_dir` and path opens. The
-  on-disk cache still writes the `TFRGBGC2` layout, using volume serial as
-  `dev`, file index as `ino`, last-write time as mtime, and creation time
-  as ctime. Blood itself disables the fragment cache on Windows.
+- The ported regex engines cover the Blood surface used by the published
+  workloads and the extra flags above. They are not a line-by-line
+  translation of every `pkg/regex` Pike/PCRE table, UCD script, or Teddy
+  extract edge.
+- Blood's sorted walker is a DFS heap with admission control. This port
+  keeps a sequence reorder sink with the same 16-file batches and
+  soft/hard caps; it does not rebuild Blood's DFS key heap.

@@ -7,14 +7,154 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::cli::{Cli, SortMode};
+use crate::cli::{Cli, Mode, SortMode};
+
+/// Blood `PAR_BATCH_FILES`: unsorted parallel walks group 64 files per work item.
+pub const PAR_BATCH_FILES: usize = 64;
+/// Blood `SORT_BATCH_FILES`: `--sort path` groups 16 files so the frontier can advance.
+pub const SORT_BATCH_FILES: usize = 16;
+/// Blood `PAR_ZIP_BATCH_FILES`: compressed files fan out two at a time.
+pub const PAR_ZIP_BATCH_FILES: usize = 2;
+/// Blood reorder soft cap (192 KiB).
+pub const REORDER_SOFT_CAP: usize = 196_608;
+/// Blood reorder hard cap (384 KiB).
+pub const REORDER_HARD_CAP: usize = 393_216;
+const FLAT_PAR_MAX_FILES: usize = 64;
+const FLAT_STRIPE_MIN: u64 = 16_777_216;
+const FLAT_STRIPE_BYTES: u64 = 8_388_608;
+
+pub fn walk_batch_files(cli: &Cli, sorted: bool) -> usize {
+    if cli.search_zip {
+        PAR_ZIP_BATCH_FILES
+    } else if sorted {
+        SORT_BATCH_FILES
+    } else {
+        PAR_BATCH_FILES
+    }
+}
+
+pub fn flat_dir_wants_par(dir: &Path, entries: &[ListedEntry], cli: &Cli) -> bool {
+    let files: Vec<_> = entries.iter().filter(|e| e.is_file).collect();
+    if files.len() <= 1 || files.len() > FLAT_PAR_MAX_FILES || cli.mode == Mode::Files {
+        return false;
+    }
+    if entries.iter().any(|e| e.is_dir) {
+        return false;
+    }
+    let mut total = 0u64;
+    let mut max_sz = 0u64;
+    for entry in &files {
+        let sz = fs::metadata(dir.join(&entry.name)).map(|m| m.len()).unwrap_or(0);
+        let capped = sz.min(1_048_576);
+        if capped > max_sz {
+            max_sz = capped;
+        }
+        total += capped;
+        if total >= 1_048_576 && total.saturating_sub(max_sz) >= 262_144 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn flat_stripe_eligible(cli: &Cli, workers: usize, n_files: usize, line_number: bool) -> bool {
+    if workers < 2 || n_files < 2 || n_files > FLAT_PAR_MAX_FILES {
+        return false;
+    }
+    if cli.search_zip
+        || cli.multiline
+        || cli.null_data
+        || cli.passthru
+        || cli.json
+        || cli.stats
+        || cli.follow
+        || cli.one_file_system
+        || cli.invert
+        || cli.only_matching
+        || cli.quiet
+        || cli.max_count.is_some()
+    {
+        return false;
+    }
+    if cli.mode == Mode::Count {
+        return true;
+    }
+    cli.mode == Mode::Lines && !line_number && cli.replace.is_none() && !cli.color_enabled()
+}
+
+pub fn plan_flat_stripes(dir: &Path, entries: &[ListedEntry]) -> Option<Vec<(usize, u64, u64)>> {
+    let mut sizes = Vec::new();
+    let mut max_sz = 0u64;
+    let mut files = 0usize;
+    for (i, entry) in entries.iter().enumerate() {
+        if !entry.is_file {
+            return None;
+        }
+        let sz = fs::metadata(dir.join(&entry.name)).map(|m| m.len()).unwrap_or(0);
+        sizes.push((i, sz));
+        files += 1;
+        if sz > max_sz {
+            max_sz = sz;
+        }
+    }
+    if files < 2 || max_sz < FLAT_STRIPE_MIN {
+        return None;
+    }
+    let mut stripes = Vec::new();
+    for (i, sz) in sizes {
+        if sz <= FLAT_STRIPE_BYTES {
+            stripes.push((i, 0, sz));
+            continue;
+        }
+        let mut cur = 0u64;
+        while sz - cur > FLAT_STRIPE_BYTES {
+            let target = cur + FLAT_STRIPE_BYTES;
+            let cut = align_stripe_cut(&dir.join(&entries[i].name), target, sz)?;
+            stripes.push((i, cur, cut));
+            cur = cut;
+        }
+        if cur < sz {
+            stripes.push((i, cur, sz));
+        }
+        if stripes.len() > 512 {
+            return None;
+        }
+    }
+    if stripes.len() <= 1 {
+        None
+    } else {
+        Some(stripes)
+    }
+}
+
+fn align_stripe_cut(path: &Path, target: u64, size: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(target)).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let mut off = target;
+    let limit = (target + 4_194_304).min(size);
+    while off < limit {
+        let want = ((limit - off) as usize).min(buf.len());
+        let n = file.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            return Some(size);
+        }
+        if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
+            return Some(off + i as u64 + 1);
+        }
+        off += n as u64;
+    }
+    None
+}
 use crate::dirent::{self, Dirent};
-use crate::ignore::skip_walk_entry;
+use crate::ignore::skip_walk_entry_hidden;
 
 #[derive(Clone, Debug)]
 pub struct SearchPath {
     pub fs_path: PathBuf,
     pub display: String,
+    pub walked: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -46,19 +186,44 @@ pub fn glob_match_pub(pattern: &str, path: &str) -> bool {
     glob_match(pattern, path)
 }
 
+thread_local! {
+    static FOLLOWED: std::cell::RefCell<std::collections::HashSet<(u64, u64)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn remember_dir(path: &Path) -> bool {
+    let Some(id) = dir_identity(path) else {
+        return true;
+    };
+    FOLLOWED.with(|set| set.borrow_mut().insert(id))
+}
+
 pub fn collect_files(paths: &[String], cli: &Cli) -> Result<Vec<SearchPath>, String> {
+    FOLLOWED.with(|set| set.borrow_mut().clear());
     let mut files = Vec::new();
     for raw in paths {
         let path = Path::new(raw);
+        if raw == "-" {
+            files.push(SearchPath {
+                fs_path: PathBuf::from("-"),
+                display: "<stdin>".to_string(),
+                walked: false,
+            });
+            continue;
+        }
         let meta = fs::metadata(path).map_err(|e| format!("{raw}: {e}"))?;
         if meta.is_file() {
             if file_allowed(path, raw, cli) {
                 files.push(SearchPath {
                     fs_path: path.to_path_buf(),
                     display: display_path(raw),
+                    walked: false,
                 });
             }
         } else if meta.is_dir() {
+            if cli.follow {
+                let _ = remember_dir(path);
+            }
             // `--sort path` is DFS with each directory listing sorted by file name,
             // matching `rg --sort path`. A parallel collect would scramble that order.
             if cli.threads > 1 && !cli.sort.is_path() && !cli.sort.is_time() {
@@ -137,13 +302,10 @@ pub fn list_dir_sorted_at(dir: &Path, cli: &Cli, depth: usize) -> Result<Vec<Lis
     children.sort_by(|a, b| a.name.cmp(&b.name));
     let mut out = Vec::with_capacity(children.len());
     for entry in children {
-        if skip_walk_entry(dir, &entry.name, entry.is_dir, cli) {
+        if skip_walk_entry_hidden(dir, &entry.name, entry.is_dir, cli, entry.hidden) {
             continue;
         }
-        if entry.is_dir && cli.max_depth.map(|m| depth >= m).unwrap_or(false) {
-            continue;
-        }
-        if entry.is_dir && cli.one_file_system && crosses_fs(dir, &dir.join(&entry.name)) {
+        if entry.is_dir && !should_enter_dir(dir, &entry.name, depth + 1, cli) {
             continue;
         }
         out.push(ListedEntry {
@@ -160,19 +322,25 @@ pub fn list_dir_raw(dir: &Path, cli: &Cli) -> Result<Vec<Dirent>, String> {
         if let Some(snap) = crate::cache::probe_dir_snap(dir) {
             let mut out = Vec::new();
             for name in snap.dirs {
+                let hidden = name.to_string_lossy().starts_with('.');
                 out.push(Dirent {
                     name,
                     is_dir: true,
                     is_file: false,
                     is_symlink: false,
+                    hidden,
+                    file_id: 0,
                 });
             }
             for name in snap.files {
+                let hidden = name.to_string_lossy().starts_with('.');
                 out.push(Dirent {
                     name,
                     is_dir: false,
                     is_file: true,
                     is_symlink: false,
+                    hidden,
+                    file_id: 0,
                 });
             }
             return Ok(out);
@@ -183,7 +351,7 @@ pub fn list_dir_raw(dir: &Path, cli: &Cli) -> Result<Vec<Dirent>, String> {
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         for e in &entries {
-            if skip_walk_entry(dir, &e.name, e.is_dir, cli) {
+            if skip_walk_entry_hidden(dir, &e.name, e.is_dir, cli, e.hidden) {
                 continue;
             }
             if e.is_dir {
@@ -197,23 +365,39 @@ pub fn list_dir_raw(dir: &Path, cli: &Cli) -> Result<Vec<Dirent>, String> {
     Ok(entries)
 }
 
-fn crosses_fs(parent: &Path, child: &Path) -> bool {
+pub fn crosses_fs(parent: &Path, child: &Path) -> bool {
+    match (dir_identity(parent), dir_identity(child)) {
+        (Some((a, _)), Some((b, _))) => a != b,
+        _ => false,
+    }
+}
+
+pub fn dir_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let Ok(a) = fs::metadata(parent) else {
-            return false;
-        };
-        let Ok(b) = fs::metadata(child) else {
-            return false;
-        };
-        a.dev() != b.dev()
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (parent, child);
-        false
+        crate::winfs::volume_and_index(path).ok()
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub fn should_enter_dir(parent: &Path, name: &std::ffi::OsStr, depth: usize, cli: &Cli) -> bool {
+    if cli.max_depth.map(|m| depth >= m).unwrap_or(false) {
+        return false;
+    }
+    if cli.one_file_system && crosses_fs(parent, &parent.join(name)) {
+        return false;
+    }
+    true
 }
 
 fn walk_dir_parallel(
@@ -231,21 +415,21 @@ fn walk_dir_parallel(
         let path = dir.join(&name);
         let is_dir = entry.is_dir;
         let is_file = entry.is_file;
-        if skip_walk_entry(dir, &name, is_dir, cli) {
+        if skip_walk_entry_hidden(dir, &name, is_dir, cli, entry.hidden) {
             continue;
         }
         let child_display = child_display(display, &name_str);
         if is_dir {
-            if cli.one_file_system && crosses_fs(dir, &path) {
-                continue;
-            }
-            if cli.max_depth.map(|m| depth < m).unwrap_or(true) {
+            if should_enter_dir(dir, &name, depth + 1, cli)
+                && (!cli.follow || remember_dir(&path))
+            {
                 dirs.push((path, child_display));
             }
         } else if is_file && file_allowed(&path, &child_display, cli) {
             out.push(SearchPath {
                 fs_path: path,
                 display: child_display,
+                walked: true,
             });
         }
     }
@@ -303,21 +487,21 @@ fn walk_dir(
         let path = dir.join(&name);
         let is_dir = entry.is_dir;
         let is_file = entry.is_file;
-        if skip_walk_entry(dir, &name, is_dir, cli) {
+        if skip_walk_entry_hidden(dir, &name, is_dir, cli, entry.hidden) {
             continue;
         }
         let child_display = child_display(display, &name_str);
         if is_dir {
-            if cli.one_file_system && crosses_fs(dir, &path) {
-                continue;
-            }
-            if cli.max_depth.map(|m| depth < m).unwrap_or(true) {
+            if should_enter_dir(dir, &name, depth + 1, cli)
+                && (!cli.follow || remember_dir(&path))
+            {
                 walk_dir(&path, &child_display, cli, depth + 1, out)?;
             }
         } else if is_file && file_allowed(&path, &child_display, cli) {
             out.push(SearchPath {
                 fs_path: path,
                 display: child_display,
+                walked: true,
             });
         }
     }

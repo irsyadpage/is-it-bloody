@@ -1,8 +1,11 @@
 //! Directory listing. On Unix this opens a directory fd and reads entries
 //! with `getdents64` (Linux) or `fdopendir`/`readdir` (other Unix), then
-//! classifies children with `fstatat`. Windows stays on `read_dir`.
+//! classifies children with `fstatat`. Windows lists with
+//! `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`, matching Blood,
+//! and falls back to `FindFirstFileW` / `FindNextFileW`.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -13,6 +16,8 @@ pub struct Dirent {
     pub is_dir: bool,
     pub is_file: bool,
     pub is_symlink: bool,
+    pub hidden: bool,
+    pub file_id: u64,
 }
 
 pub fn read_dir_entries(dir: &Path, follow: bool) -> io::Result<Vec<Dirent>> {
@@ -28,25 +33,18 @@ pub fn read_dir_entries(dir: &Path, follow: bool) -> io::Result<Vec<Dirent>> {
 
 #[cfg(not(unix))]
 fn windows_read_dir(dir: &Path, follow: bool) -> io::Result<Vec<Dirent>> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let ty = entry.file_type()?;
-        let (is_dir, is_file, is_symlink) = if follow && ty.is_symlink() {
-            let path = entry.path();
-            (path.is_dir(), path.is_file(), true)
-        } else {
-            (ty.is_dir(), ty.is_file(), ty.is_symlink())
-        };
-        out.push(Dirent {
-            name,
-            is_dir,
-            is_file,
-            is_symlink,
-        });
-    }
-    Ok(out)
+    let entries = crate::winfs::read_dir_entries(dir, follow)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| Dirent {
+            hidden: e.hidden || crate::winfs::is_hidden_name(&e.name),
+            name: e.name,
+            is_dir: e.is_dir,
+            is_file: e.is_file,
+            is_symlink: e.is_symlink,
+            file_id: e.file_id,
+        })
+        .collect())
 }
 
 #[cfg(unix)]
@@ -77,11 +75,14 @@ fn unix_read_dir(dir: &Path, follow: bool) -> io::Result<Vec<Dirent>> {
             continue;
         }
         let (is_dir, is_file, is_symlink) = classify_at(dir_file.as_raw_fd(), &name, follow)?;
+        let hidden = name.to_string_lossy().starts_with('.');
         out.push(Dirent {
             name,
             is_dir,
             is_file,
             is_symlink,
+            hidden,
+            file_id: 0,
         });
     }
     Ok(out)
