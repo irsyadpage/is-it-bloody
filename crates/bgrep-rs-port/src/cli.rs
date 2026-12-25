@@ -54,7 +54,6 @@ pub struct Cli {
     pub threads: usize,
     pub sort: SortMode,
     pub hidden: bool,
-    #[allow(dead_code)]
     pub no_ignore: bool,
     pub globs: Vec<GlobFilter>,
     pub types: Vec<String>,

@@ -1,14 +1,21 @@
 //! `bgrep-rs-port` is the close Rust port of Blood `bgrep`.
 //!
 //! It follows Blood's strategy: 64 KiB first reads, 256 KiB streaming,
-//! parallel `pread` counts on files of 2 MiB or more, literal scans,
-//! regex prefilters, parallel walks, and path-ordered output.
+//! parallel `pread` counts on files of 2 MiB or more, pair-probe literal
+//! scans, AVX2 newline kernels, regex lead hints with `alt_req_plan`
+//! adaptive dispatch, parallel walks, and path-ordered output.
 
+mod alt;
 mod cli;
 mod fileio;
+mod freq;
+mod ignore;
+mod literal;
 mod matcher;
 mod output;
+mod req;
 mod search;
+mod simd;
 mod walk;
 
 use std::io::{self, Write};
@@ -248,12 +255,12 @@ fn search_seq_dir(
     for entry in entries.unwrap().filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if !cli.hidden && name_str.starts_with('.') {
-            continue;
-        }
         let ty = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+        if ignore::skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+            continue;
+        }
         if ty.is_dir() {
             if search_seq_dir(
                 &dir.join(&name),
@@ -363,12 +370,12 @@ fn search_fused(
                 for entry in entries.filter_map(|e| e.ok()) {
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
-                    if !cli.hidden && name_str.starts_with('.') {
-                        continue;
-                    }
                     let ty = entry
                         .file_type()
                         .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+                    if ignore::skip_walk_entry(&dir, &name, ty.is_dir(), &cli) {
+                        continue;
+                    }
                     if ty.is_dir() {
                         local.push((dir.join(&name), walk::child_display(&display, &name_str)));
                         pending.fetch_add(1, Ordering::Relaxed);

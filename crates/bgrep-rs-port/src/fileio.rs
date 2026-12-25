@@ -21,6 +21,8 @@ pub const PAR_WINDOW: usize = 256 * 1024;
 thread_local! {
     static READ_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(CHUNK));
     static CARRY_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(CHUNK));
+    static PREAD_WINDOW: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(PAR_WINDOW));
+    static PREAD_CARRY: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(CHUNK));
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +87,40 @@ pub fn with_carry_buf<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
         buf.clear();
         f(&mut buf)
     })
+}
+
+/// Reused 256 KiB `pread` window. Capacity is kept; the buffer is not zeroed.
+pub fn with_pread_bufs<T>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> T) -> T {
+    PREAD_WINDOW.with(|window_slot| {
+        PREAD_CARRY.with(|carry_slot| {
+            let mut window = window_slot.borrow_mut();
+            let mut carry = carry_slot.borrow_mut();
+            window.clear();
+            carry.clear();
+            let cap = window.capacity();
+            if cap < PAR_WINDOW {
+                window.reserve(PAR_WINDOW - cap);
+            }
+            f(&mut window, &mut carry)
+        })
+    })
+}
+
+/// Read `want` bytes at `offset` into `buf` without zeroing a fresh window.
+pub fn pread_window(file: &File, offset: u64, buf: &mut Vec<u8>, want: usize) -> io::Result<usize> {
+    buf.clear();
+    if want == 0 {
+        return Ok(0);
+    }
+    if buf.capacity() < want {
+        buf.reserve(want - buf.capacity());
+    }
+    let dst = unsafe { std::slice::from_raw_parts_mut(buf.spare_capacity_mut().as_mut_ptr().cast::<u8>(), want) };
+    let n = pread_fill(file, offset, dst)?;
+    unsafe {
+        buf.set_len(n);
+    }
+    Ok(n)
 }
 
 /// Load one already-opened file the way Blood `read_lean` does.

@@ -8,37 +8,18 @@
 //! Regex search scans required-literal prefilters first, then verifies
 //! candidate lines.
 
-use std::cell::RefCell;
 use std::fs::File;
 
 use crate::cli::Mode;
 use crate::fileio::{
-    last_line_end, load_opened, pread_fill, read_append, with_carry_buf, with_read_buf, LoadKind,
-    CHUNK, HUGE, PAR_WINDOW,
+    last_line_end, load_opened, pread_fill, pread_window, read_append, with_carry_buf,
+    with_pread_bufs, with_read_buf, LoadKind, CHUNK, HUGE, PAR_WINDOW,
 };
+use crate::literal::{find_lit, LitScanProbe};
 use crate::matcher::Matcher;
 use crate::output::OutBuf;
-
-thread_local! {
-    static FINDER: RefCell<Option<(Vec<u8>, memchr::memmem::Finder<'static>)>> =
-        RefCell::new(None);
-}
-
-fn with_literal_finder<T>(needle: &[u8], f: impl FnOnce(&memchr::memmem::Finder<'_>) -> T) -> T {
-    FINDER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let rebuild = slot
-            .as_ref()
-            .map(|(cached, _)| cached.as_slice() != needle)
-            .unwrap_or(true);
-        if rebuild {
-            let owned = needle.to_vec();
-            let finder = memchr::memmem::Finder::new(&owned).into_owned();
-            *slot = Some((owned, finder));
-        }
-        f(&slot.as_ref().unwrap().1)
-    })
-}
+use crate::req::suffix_check_ok;
+use crate::simd;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SearchStats {
@@ -82,6 +63,7 @@ fn search_buf_from(
         return search_literal(
             data,
             needle,
+            matcher.literal_probe(),
             mode,
             line_number,
             with_filename,
@@ -224,7 +206,7 @@ fn search_stream(
 }
 
 fn looks_binary_chunk(data: &[u8]) -> bool {
-    memchr::memchr(0, data).is_some()
+    simd::find_byte(data, 0, 0) < data.len()
 }
 
 fn consume_part(
@@ -259,8 +241,8 @@ fn count_block(data: &[u8], matcher: &Matcher, first_only: bool) -> u64 {
     if data.is_empty() {
         return 0;
     }
-    if let Some(needle) = matcher.literal() {
-        return count_literal_lines(data, needle, first_only);
+    if matcher.literal().is_some() {
+        return count_literal_lines(data, matcher, first_only);
     }
     if matcher.regex().is_some() {
         return count_regex_lines(data, matcher, first_only);
@@ -268,79 +250,86 @@ fn count_block(data: &[u8], matcher: &Matcher, first_only: bool) -> u64 {
     count_slow_lines(data, matcher, first_only)
 }
 
-fn count_literal_lines(data: &[u8], needle: &[u8], first_only: bool) -> u64 {
+fn count_literal_lines(data: &[u8], matcher: &Matcher, first_only: bool) -> u64 {
+    let needle = matcher.literal().unwrap();
     if needle.is_empty() {
         let n = count_lines(data);
         return if first_only { n.min(1) } else { n };
     }
-    with_literal_finder(needle, |finder| {
-        let mut count = 0u64;
-        let mut pos = 0usize;
-        while pos < data.len() {
-            let Some(rel) = finder.find(&data[pos..]) else {
-                break;
-            };
-            let at = pos + rel;
-            count += 1;
-            if first_only {
-                return 1;
-            }
-            let after = at + needle.len();
-            if after >= data.len() {
-                break;
-            }
-            match memchr::memchr(b'\n', &data[after..]) {
-                Some(i) => pos = after + i + 1,
-                None => break,
-            }
+    if needle.len() == 1 {
+        return count_byte_lines(data, needle[0], first_only);
+    }
+    let probe = matcher.literal_probe().unwrap();
+    let nlen = needle.len();
+    let mut count = 0u64;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let at = find_lit(data, pos, needle, probe);
+        if at >= data.len() {
+            break;
         }
-        count
-    })
+        count += 1;
+        if first_only {
+            return 1;
+        }
+        let after = at + nlen;
+        if after >= data.len() {
+            break;
+        }
+        let nl = simd::find_nl(data, after);
+        if nl >= data.len() {
+            break;
+        }
+        pos = nl + 1;
+    }
+    count
+}
+
+fn count_byte_lines(data: &[u8], needle: u8, first_only: bool) -> u64 {
+    let mut count = 0u64;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let at = simd::find_byte(data, pos, needle);
+        if at >= data.len() {
+            break;
+        }
+        count += 1;
+        if first_only {
+            return 1;
+        }
+        let after = at + 1;
+        if after >= data.len() {
+            break;
+        }
+        let nl = simd::find_nl(data, after);
+        if nl >= data.len() {
+            break;
+        }
+        pos = nl + 1;
+    }
+    count
 }
 
 fn count_regex_lines(data: &[u8], matcher: &Matcher, first_only: bool) -> u64 {
     let re = matcher.regex().unwrap();
     if matcher.has_prefilter() {
-        let mut count = 0u64;
-        let mut pos = 0usize;
-        while pos < data.len() {
-            let Some(at) = matcher.find_prefilter(data, pos) else {
-                break;
-            };
-            let line_start = line_begin(data, at);
-            let line_end = match memchr::memchr(b'\n', &data[at..]) {
-                Some(i) => at + i,
-                None => data.len(),
-            };
-            if re.is_match(&data[line_start..line_end]) {
-                count += 1;
-                if first_only {
-                    return 1;
-                }
-            }
-            pos = if line_end < data.len() {
-                line_end + 1
-            } else {
-                data.len()
-            };
-        }
-        return count;
+        let mut dummy = OutBuf::new();
+        let stats = search_regex_adaptive(
+            data, re, matcher, Mode::Count, false, false, "", 1, &mut dummy, first_only,
+        );
+        return stats.count;
     }
     let mut count = 0u64;
     let mut start = 0usize;
     while start < data.len() {
-        let rel = memchr::memchr(b'\n', &data[start..]);
-        let end = match rel {
-            Some(i) => start + i,
-            None => data.len(),
-        };
+        let end = simd::find_nl(data, start);
         if re.is_match(&data[start..end]) {
             count += 1;
             if first_only {
                 return 1;
             }
         }
-        if rel.is_none() {
+        if end >= data.len() {
             break;
         }
         start = end + 1;
@@ -352,18 +341,14 @@ fn count_slow_lines(data: &[u8], matcher: &Matcher, first_only: bool) -> u64 {
     let mut count = 0u64;
     let mut start = 0usize;
     while start < data.len() {
-        let rel = memchr::memchr(b'\n', &data[start..]);
-        let end = match rel {
-            Some(i) => start + i,
-            None => data.len(),
-        };
+        let end = simd::find_nl(data, start);
         if matcher.is_match(&data[start..end]) {
             count += 1;
             if first_only {
                 return 1;
             }
         }
-        if rel.is_none() {
+        if end >= data.len() {
             break;
         }
         start = end + 1;
@@ -431,7 +416,10 @@ fn align_to_line(file: &File, target: u64, size: u64) -> std::io::Result<u64> {
         if n == 0 {
             return Ok(size);
         }
-        if let Some(i) = memchr::memchr(b'\n', &probe[..n]) {
+        if let Some(i) = {
+            let at = simd::find_nl(&probe[..n], 0);
+            if at < n { Some(at) } else { None }
+        } {
             return Ok(off + i as u64 + 1);
         }
         off += n as u64;
@@ -448,38 +436,96 @@ fn count_pread_range(
     if start >= end {
         return Ok(0);
     }
-    let mut carry = Vec::with_capacity(PAR_WINDOW);
-    let mut window = vec![0u8; PAR_WINDOW];
-    let mut pos = start;
-    let mut total = 0u64;
-    while pos < end {
-        let want = ((end - pos) as usize).min(PAR_WINDOW);
-        let n = pread_fill(file, pos, &mut window[..want])?;
-        if n == 0 {
-            break;
+    with_pread_bufs(|window, carry| {
+        let mut pos = start;
+        let mut total = 0u64;
+        while pos < end {
+            let want = ((end - pos) as usize).min(PAR_WINDOW);
+            let n = pread_window(file, pos, window, want)?;
+            if n == 0 {
+                break;
+            }
+            pos += n as u64;
+            let last = pos >= end;
+            total += count_window_lines(window, carry, matcher, last);
         }
-        carry.extend_from_slice(&window[..n]);
-        pos += n as u64;
-        let use_len = if pos < end {
-            last_line_end(&carry)
+        if !carry.is_empty() {
+            total += count_block(carry, matcher, false);
+            carry.clear();
+        }
+        Ok(total)
+    })
+}
+
+/// Count complete lines from `window`. Leftover partial lines stay in `carry`.
+/// When `carry` is empty and the window is a complete set of lines, the count
+/// runs on the `pread` buffer and does not copy the window.
+fn count_window_lines(
+    window: &[u8],
+    carry: &mut Vec<u8>,
+    matcher: &Matcher,
+    last: bool,
+) -> u64 {
+    if window.is_empty() {
+        return 0;
+    }
+    if carry.is_empty() {
+        let use_len = if last {
+            window.len()
         } else {
-            carry.len()
+            last_line_end(window)
         };
-        if use_len == 0 {
-            continue;
+        let mut total = 0u64;
+        if use_len > 0 {
+            total += count_block(&window[..use_len], matcher, false);
         }
-        total += count_block(&carry[..use_len], matcher, false);
-        carry.drain(..use_len);
+        if use_len < window.len() {
+            carry.extend_from_slice(&window[use_len..]);
+        }
+        return total;
     }
-    if !carry.is_empty() {
-        total += count_block(&carry, matcher, false);
+    match {
+        let at = simd::find_nl(window, 0);
+        if at < window.len() { Some(at) } else { None }
+    } {
+        Some(nl) => {
+            carry.extend_from_slice(&window[..=nl]);
+            let mut total = count_block(carry, matcher, false);
+            carry.clear();
+            let rest = &window[nl + 1..];
+            if rest.is_empty() {
+                return total;
+            }
+            let use_len = if last {
+                rest.len()
+            } else {
+                last_line_end(rest)
+            };
+            if use_len > 0 {
+                total += count_block(&rest[..use_len], matcher, false);
+            }
+            if use_len < rest.len() {
+                carry.extend_from_slice(&rest[use_len..]);
+            }
+            total
+        }
+        None => {
+            carry.extend_from_slice(window);
+            if last {
+                let total = count_block(carry, matcher, false);
+                carry.clear();
+                total
+            } else {
+                0
+            }
+        }
     }
-    Ok(total)
 }
 
 fn search_literal(
     data: &[u8],
     needle: &[u8],
+    probe: Option<LitScanProbe>,
     mode: Mode,
     line_number: bool,
     with_filename: bool,
@@ -499,48 +545,44 @@ fn search_literal(
             out,
         );
     }
-    with_literal_finder(needle, |finder| {
-        let mut stats = SearchStats::default();
-        let mut pos = 0usize;
-        let mut line_no = first_line;
-        let mut scanned = 0usize;
-        while pos < data.len() {
-            let Some(rel) = finder.find(&data[pos..]) else {
-                break;
-            };
-            let at = pos + rel;
-            let line_start = line_begin(data, at);
-            let line_end = match memchr::memchr(b'\n', &data[at..]) {
-                Some(i) => at + i,
-                None => data.len(),
-            };
-            stats.matched = true;
-            stats.count += 1;
-            match mode {
-                Mode::Count => {}
-                Mode::FilesWithMatches => return stats,
-                Mode::Lines => {
-                    if line_number {
-                        line_no += count_nl(&data[scanned..line_start]);
-                        scanned = line_start;
-                    }
-                    out.write_line(
-                        with_filename,
-                        path,
-                        line_number,
-                        line_no,
-                        &data[line_start..line_end],
-                    );
-                }
-            }
-            pos = if line_end < data.len() {
-                line_end + 1
-            } else {
-                data.len()
-            };
+    let probe = probe.unwrap_or_else(|| crate::literal::make_lit_probe(needle));
+    let mut stats = SearchStats::default();
+    let mut pos = 0usize;
+    let mut line_no = first_line;
+    let mut scanned = 0usize;
+    while pos < data.len() {
+        let at = find_lit(data, pos, needle, probe);
+        if at >= data.len() {
+            break;
         }
-        stats
-    })
+        let line_start = line_begin(data, at);
+        let line_end = simd::find_nl(data, at);
+        stats.matched = true;
+        stats.count += 1;
+        match mode {
+            Mode::Count => {}
+            Mode::FilesWithMatches => return stats,
+            Mode::Lines => {
+                if line_number {
+                    line_no += count_nl(&data[scanned..line_start]);
+                    scanned = line_start;
+                }
+                out.write_line(
+                    with_filename,
+                    path,
+                    line_number,
+                    line_no,
+                    &data[line_start..line_end],
+                );
+            }
+        }
+        pos = if line_end < data.len() {
+            line_end + 1
+        } else {
+            data.len()
+        };
+    }
+    stats
 }
 
 fn search_regex(
@@ -555,7 +597,7 @@ fn search_regex(
     out: &mut OutBuf,
 ) -> SearchStats {
     if matcher.has_prefilter() {
-        return search_regex_prefilter(
+        return search_regex_adaptive(
             data,
             re,
             matcher,
@@ -565,6 +607,7 @@ fn search_regex(
             path,
             first_line,
             out,
+            false,
         );
     }
     let mut stats = SearchStats::default();
@@ -576,10 +619,7 @@ fn search_regex(
             continue;
         }
         let line_start = line_begin(data, m.start());
-        let line_end = match memchr::memchr(b'\n', &data[m.start()..]) {
-            Some(i) => m.start() + i,
-            None => data.len(),
-        };
+        let line_end = simd::find_nl(data, m.start());
         stats.matched = true;
         stats.count += 1;
         match mode {
@@ -608,7 +648,9 @@ fn search_regex(
     stats
 }
 
-fn search_regex_prefilter(
+/// Blood adaptive regex scan: primary hints, then after 64 dense hits trial
+/// `alt_req_plan` and keep the sparser plan. Candidate lines are always verified.
+fn search_regex_adaptive(
     data: &[u8],
     re: &regex::bytes::Regex,
     matcher: &Matcher,
@@ -618,43 +660,298 @@ fn search_regex_prefilter(
     path: &str,
     first_line: u64,
     out: &mut OutBuf,
+    first_only: bool,
 ) -> SearchStats {
+    let hints = matcher.hints();
+    let alt = matcher.alt_req_plan();
+    if hints.len() == 1 {
+        return drive_regex_prefix(
+            data, re, matcher, hints[0].as_slice(), alt, mode, line_number, with_filename, path,
+            first_line, out, first_only,
+        );
+    }
+    if alt.is_some() {
+        return drive_regex_lines_adaptive(
+            data, re, matcher, mode, line_number, with_filename, path, first_line, out, first_only,
+        );
+    }
+    drive_regex_lines(
+        data, re, matcher, false, 0, mode, line_number, with_filename, path, first_line, 0, out,
+        first_only,
+    )
+}
+
+fn drive_regex_prefix(
+    data: &[u8],
+    re: &regex::bytes::Regex,
+    matcher: &Matcher,
+    hint: &[u8],
+    alt: Option<&crate::alt::AltPlan>,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    first_line: u64,
+    out: &mut OutBuf,
+    first_only: bool,
+) -> SearchStats {
+    let probe = crate::literal::make_lit_probe(hint);
     let mut stats = SearchStats::default();
-    let mut pos = 0usize;
+    let mut from = 0usize;
+    let mut hits = 0u64;
     let mut line_no = first_line;
     let mut scanned = 0usize;
-    while pos < data.len() {
-        let Some(at) = matcher.find_prefilter(data, pos) else {
+    let suffix = matcher.suffix_check();
+    let skip = matcher.suffix_skip();
+    while from < data.len() {
+        let p = find_lit(data, from, hint, probe);
+        if p >= data.len() {
             break;
-        };
-        let line_start = line_begin(data, at);
-        let line_end = match memchr::memchr(b'\n', &data[at..]) {
-            Some(i) => at + i,
-            None => data.len(),
-        };
-        let line = &data[line_start..line_end];
-        if re.is_match(line) {
-            stats.matched = true;
-            stats.count += 1;
-            match mode {
-                Mode::Count => {}
-                Mode::FilesWithMatches => return stats,
-                Mode::Lines => {
-                    if line_number {
-                        line_no += count_nl(&data[scanned..line_start]);
-                        scanned = line_start;
-                    }
-                    out.write_line(with_filename, path, line_number, line_no, line);
-                }
+        }
+        if let Some(sc) = suffix {
+            if !suffix_check_ok(data, p + skip, sc) {
+                from = p + 1;
+                continue;
             }
         }
-        pos = if line_end < data.len() {
-            line_end + 1
-        } else {
-            data.len()
-        };
+        let line_end = simd::find_nl(data, p + hint.len());
+        if record_regex_line(
+            data, re, from, p, line_end, mode, line_number, with_filename, path, first_only,
+            &mut stats, &mut line_no, &mut scanned, out,
+        ) {
+            return stats;
+        }
+        if line_end >= data.len() {
+            break;
+        }
+        from = line_end + 1;
+        hits += 1;
+        if hits >= 64 && from < (hits as usize).saturating_mul(512) && alt.is_some() {
+            let rest = drive_regex_alt_from(
+                data,
+                re,
+                matcher,
+                line_begin(data, from),
+                mode,
+                line_number,
+                with_filename,
+                path,
+                line_no,
+                scanned,
+                out,
+                first_only,
+            );
+            stats.matched |= rest.matched;
+            stats.count += rest.count;
+            return stats;
+        }
     }
     stats
+}
+
+fn drive_regex_lines_adaptive(
+    data: &[u8],
+    re: &regex::bytes::Regex,
+    matcher: &Matcher,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    first_line: u64,
+    out: &mut OutBuf,
+    first_only: bool,
+) -> SearchStats {
+    let mut stats = SearchStats::default();
+    let mut cursor = 0usize;
+    let mut hits = 0u64;
+    let mut line_no = first_line;
+    let mut scanned = 0usize;
+    while cursor < data.len() {
+        let Some(best) = matcher.find_prefilter(data, cursor) else {
+            return stats;
+        };
+        let line_end = simd::find_nl(data, best);
+        if record_regex_line(
+            data, re, cursor, best, line_end, mode, line_number, with_filename, path, first_only,
+            &mut stats, &mut line_no, &mut scanned, out,
+        ) {
+            return stats;
+        }
+        if line_end >= data.len() {
+            return stats;
+        }
+        cursor = line_end + 1;
+        hits += 1;
+        if hits >= 64 && cursor < (hits as usize).saturating_mul(512) {
+            break;
+        }
+    }
+    if cursor >= data.len() {
+        return stats;
+    }
+    let pri_bph = cursor / hits as usize;
+    let trial_start = cursor;
+    let mut alt_hits = 0u64;
+    let mut keep_alt = true;
+    while cursor < data.len() {
+        let Some(best) = matcher.find_alt_req(data, cursor) else {
+            return stats;
+        };
+        let line_end = simd::find_nl(data, best);
+        if record_regex_line(
+            data, re, cursor, best, line_end, mode, line_number, with_filename, path, first_only,
+            &mut stats, &mut line_no, &mut scanned, out,
+        ) {
+            return stats;
+        }
+        if line_end >= data.len() {
+            return stats;
+        }
+        cursor = line_end + 1;
+        alt_hits += 1;
+        let span = cursor - trial_start;
+        if alt_hits >= 64 {
+            keep_alt = span.saturating_mul(4) >= pri_bph.saturating_mul(alt_hits as usize).saturating_mul(5);
+            break;
+        }
+        if span >= 64 * 512 {
+            break;
+        }
+    }
+    if cursor >= data.len() {
+        return stats;
+    }
+    let rest = if keep_alt {
+        drive_regex_alt_from(
+            data, re, matcher, cursor, mode, line_number, with_filename, path, line_no, scanned, out,
+            first_only,
+        )
+    } else {
+        drive_regex_lines(
+            data, re, matcher, false, cursor, mode, line_number, with_filename, path, line_no,
+            scanned, out, first_only,
+        )
+    };
+    stats.matched |= rest.matched;
+    stats.count += rest.count;
+    stats
+}
+
+fn drive_regex_lines(
+    data: &[u8],
+    re: &regex::bytes::Regex,
+    matcher: &Matcher,
+    use_alt: bool,
+    start_cursor: usize,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    first_line: u64,
+    scanned_at: usize,
+    out: &mut OutBuf,
+    first_only: bool,
+) -> SearchStats {
+    let mut stats = SearchStats::default();
+    let mut cursor = start_cursor;
+    let mut line_no = first_line;
+    let mut scanned = scanned_at;
+    while cursor < data.len() {
+        let found = if use_alt {
+            matcher.find_alt_req(data, cursor)
+        } else {
+            matcher.find_prefilter(data, cursor)
+        };
+        let Some(best) = found else {
+            break;
+        };
+        let line_end = simd::find_nl(data, best);
+        if record_regex_line(
+            data, re, cursor, best, line_end, mode, line_number, with_filename, path, first_only,
+            &mut stats, &mut line_no, &mut scanned, out,
+        ) {
+            return stats;
+        }
+        if line_end >= data.len() {
+            break;
+        }
+        cursor = line_end + 1;
+    }
+    stats
+}
+
+fn drive_regex_alt_from(
+    data: &[u8],
+    re: &regex::bytes::Regex,
+    matcher: &Matcher,
+    start_cursor: usize,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    first_line: u64,
+    scanned: usize,
+    out: &mut OutBuf,
+    first_only: bool,
+) -> SearchStats {
+    let mut stats = SearchStats::default();
+    let mut cursor = start_cursor;
+    let mut line_no = first_line;
+    let mut scanned = scanned;
+    while cursor < data.len() {
+        let Some(best) = matcher.find_alt_req(data, cursor) else {
+            break;
+        };
+        let line_end = simd::find_nl(data, best);
+        if record_regex_line(
+            data, re, cursor, best, line_end, mode, line_number, with_filename, path, first_only,
+            &mut stats, &mut line_no, &mut scanned, out,
+        ) {
+            return stats;
+        }
+        if line_end >= data.len() {
+            break;
+        }
+        cursor = line_end + 1;
+    }
+    stats
+}
+
+fn record_regex_line(
+    data: &[u8],
+    re: &regex::bytes::Regex,
+    _from: usize,
+    hit: usize,
+    line_end: usize,
+    mode: Mode,
+    line_number: bool,
+    with_filename: bool,
+    path: &str,
+    first_only: bool,
+    stats: &mut SearchStats,
+    line_no: &mut u64,
+    scanned: &mut usize,
+    out: &mut OutBuf,
+) -> bool {
+    let line_start = line_begin(data, hit);
+    let line = &data[line_start..line_end];
+    if !re.is_match(line) {
+        return false;
+    }
+    stats.matched = true;
+    stats.count += 1;
+    match mode {
+        Mode::Count => {}
+        Mode::FilesWithMatches => return true,
+        Mode::Lines => {
+            if line_number {
+                *line_no += count_nl(&data[*scanned..line_start]);
+                *scanned = line_start;
+            }
+            out.write_line(with_filename, path, line_number, *line_no, line);
+        }
+    }
+    first_only
 }
 
 fn search_lines(
@@ -671,11 +968,7 @@ fn search_lines(
     let mut line_no = first_line;
     let mut start = 0usize;
     while start < data.len() {
-        let rel = memchr::memchr(b'\n', &data[start..]);
-        let end = match rel {
-            Some(i) => start + i,
-            None => data.len(),
-        };
+        let end = simd::find_nl(data, start);
         let line = &data[start..end];
         if matcher.line_match(line) {
             stats.matched = true;
@@ -686,7 +979,7 @@ fn search_lines(
                 Mode::Lines => out.write_line(with_filename, path, line_number, line_no, line),
             }
         }
-        if rel.is_none() {
+        if end >= data.len() {
             break;
         }
         start = end + 1;
@@ -721,7 +1014,7 @@ fn line_begin(data: &[u8], at: usize) -> usize {
 }
 
 fn count_nl(data: &[u8]) -> u64 {
-    memchr::memchr_iter(b'\n', data).count() as u64
+    simd::count_nl(data)
 }
 
 fn count_lines(data: &[u8]) -> u64 {
@@ -741,4 +1034,60 @@ pub fn count_buf_parallel(data: &[u8], matcher: &Matcher, threads: usize) -> Sea
     let mut sink = OutBuf::new();
     let _ = threads;
     search_buf(data, matcher, Mode::Count, false, false, "", &mut sink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Mode, SortMode};
+
+    fn bench_cli() -> Cli {
+        Cli {
+            pattern: r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}".to_string(),
+            paths: Vec::new(),
+            mode: Mode::Lines,
+            line_number: false,
+            with_filename: None,
+            quiet: false,
+            fixed: false,
+            ignore_case: false,
+            word: false,
+            threads: 1,
+            sort: SortMode::None,
+            hidden: false,
+            no_ignore: false,
+            globs: Vec::new(),
+            types: Vec::new(),
+            help: false,
+            version: false,
+        }
+    }
+
+    #[test]
+    fn alt_req_plan_does_not_drop_matches() {
+        let matcher = Matcher::new(&bench_cli()).unwrap();
+        assert!(matcher.alt_req_plan().is_some());
+        let mut data = Vec::new();
+        for i in 0..220 {
+            if i == 0 || i == 126 || i == 128 || i == 200 {
+                data.extend_from_slice(b"svc-01 host=node-01 ms=850\n");
+            } else if i % 2 == 1 {
+                data.extend_from_slice(b"svc-20 host=node-01 ms=100\n");
+            } else {
+                data.extend_from_slice(b"svc-01 host=node-01 ms=100\n");
+            }
+        }
+        data.extend_from_slice(b"svc-15 host=node-01 ms=999");
+        let mut out = OutBuf::new();
+        let stats = search_buf(&data, &matcher, Mode::Lines, false, false, "", &mut out);
+        let text = String::from_utf8(out.as_slice().to_vec()).unwrap();
+        assert_eq!(stats.count, 5);
+        assert_eq!(
+            text,
+            "svc-01 host=node-01 ms=850\nsvc-01 host=node-01 ms=850\nsvc-01 host=node-01 ms=850\nsvc-01 host=node-01 ms=850\nsvc-15 host=node-01 ms=999\n"
+        );
+        let mut count_out = OutBuf::new();
+        let counted = search_buf(&data, &matcher, Mode::Count, false, false, "", &mut count_out);
+        assert_eq!(counted.count, 5);
+    }
 }

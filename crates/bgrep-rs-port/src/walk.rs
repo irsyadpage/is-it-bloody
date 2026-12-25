@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{Cli, SortMode};
+use crate::ignore::skip_walk_entry;
 
 #[derive(Clone, Debug)]
 pub struct SearchPath {
@@ -94,13 +95,12 @@ pub fn list_dir_sorted(dir: &Path, cli: &Cli) -> Result<Vec<ListedEntry>, String
     let mut out = Vec::with_capacity(children.len());
     for entry in children {
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !cli.hidden && name_str.starts_with('.') {
-            continue;
-        }
         let ty = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+        if skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+            continue;
+        }
         out.push(ListedEntry {
             name,
             is_dir: ty.is_dir(),
@@ -121,14 +121,14 @@ fn walk_dir_parallel(
     for entry in entries.filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if !cli.hidden && name_str.starts_with('.') {
-            continue;
-        }
-        let child_display = child_display(display, &name_str);
         let path = entry.path();
         let ty = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+            continue;
+        }
+        let child_display = child_display(display, &name_str);
         if ty.is_dir() {
             dirs.push((path, child_display));
         } else if ty.is_file() && file_allowed(&path, &child_display, cli) {
@@ -181,14 +181,14 @@ fn walk_dir(dir: &Path, display: &str, cli: &Cli, out: &mut Vec<SearchPath>) -> 
     for entry in children {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if !cli.hidden && name_str.starts_with('.') {
-            continue;
-        }
-        let child_display = child_display(display, &name_str);
         let path = entry.path();
         let ty = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+            continue;
+        }
+        let child_display = child_display(display, &name_str);
         if ty.is_dir() {
             walk_dir(&path, &child_display, cli, out)?;
         } else if ty.is_file() && file_allowed(&path, &child_display, cli) {

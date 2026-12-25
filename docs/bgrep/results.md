@@ -26,15 +26,15 @@ Times are milliseconds. Lower is faster. Every row passed the stdout parity chec
 
 | Workload | `rg` | `rg` v3 | Blood `bgrep` | close port | fast `bgrep-rs` |
 |---|---:|---:|---:|---:|---:|
-| regex, one thread, 50 MB log | 75.019 ± 7.000 | 74.438 ± 6.038 | 128.923 ± 8.709 | 112.264 ± 3.252 | 48.017 ± 4.766 |
-| `pub fn`, one thread, compiler tree | 54.364 ± 3.260 | 62.960 ± 35.379 | 51.376 ± 11.807 | 42.947 ± 2.410 | 41.535 ± 2.234 |
-| count `NEEDLE_A` in 10,000 files | 19.946 ± 1.012 | 19.910 ± 2.085 | 17.224 ± 1.605 | 11.253 ± 1.018 | 9.780 ± 0.978 |
-| same count, `--sort path` | 48.098 ± 2.140 | 46.483 ± 4.459 | 15.401 ± 1.813 | 13.034 ± 0.992 | 12.839 ± 1.023 |
-| count `ERROR`, one thread | 10.067 ± 0.639 | 10.800 ± 0.710 | 11.071 ± 0.374 | 11.654 ± 0.268 | 8.389 ± 0.406 |
-| count `ERROR`, multi-thread | 7.802 ± 0.247 | 8.726 ± 0.260 | 4.925 ± 0.613 | 6.891 ± 1.172 | 4.090 ± 0.563 |
-| `pub fn`, multi-thread, compiler tree | 22.039 ± 1.324 | 20.779 ± 1.175 | 14.923 ± 1.725 | 14.205 ± 2.279 | 13.443 ± 1.289 |
-| `Lineage`, multi-thread, compiler tree | 17.398 ± 0.957 | 18.033 ± 1.872 | 12.967 ± 2.947 | 11.956 ± 1.258 | 11.079 ± 0.695 |
-| `VM_MAX_BYTES`, multi-thread, compiler tree | 17.249 ± 5.900 | 14.436 ± 1.320 | 10.883 ± 1.808 | 10.272 ± 0.766 | 9.807 ± 1.196 |
+| regex, one thread, 50 MB log | 72.266 ± 1.572 | 72.383 ± 2.638 | 129.497 ± 5.279 | 38.157 ± 2.579 | 45.814 ± 2.932 |
+| `pub fn`, one thread, compiler tree | 60.090 ± 1.215 | 59.029 ± 3.043 | 52.569 ± 2.332 | 53.486 ± 5.327 | 47.394 ± 1.174 |
+| count `NEEDLE_A` in 10,000 files | 22.372 ± 1.899 | 21.600 ± 1.506 | 19.022 ± 2.330 | 14.841 ± 2.094 | 10.336 ± 0.619 |
+| same count, `--sort path` | 51.446 ± 6.826 | 48.401 ± 3.958 | 16.213 ± 2.058 | 13.842 ± 1.565 | 14.163 ± 2.058 |
+| count `ERROR`, one thread | 10.051 ± 0.474 | 11.430 ± 2.431 | 11.395 ± 0.381 | 11.781 ± 0.597 | 8.518 ± 0.565 |
+| count `ERROR`, multi-thread | 7.796 ± 0.250 | 8.660 ± 0.423 | 4.851 ± 0.540 | 5.567 ± 1.183 | 4.079 ± 1.363 |
+| `pub fn`, multi-thread, compiler tree | 21.557 ± 1.263 | 19.554 ± 1.253 | 14.251 ± 1.274 | 13.022 ± 0.813 | 12.793 ± 1.760 |
+| `Lineage`, multi-thread, compiler tree | 20.269 ± 6.164 | 17.944 ± 4.739 | 13.599 ± 3.193 | 15.140 ± 5.271 | 13.215 ± 4.997 |
+| `VM_MAX_BYTES`, multi-thread, compiler tree | 16.104 ± 0.464 | 15.466 ± 0.988 | 11.579 ± 1.353 | 12.189 ± 0.895 | 11.057 ± 0.857 |
 
 ## Peak RSS
 
@@ -42,9 +42,9 @@ Peak resident memory in KiB, mean ± standard deviation.
 
 | Workload | `rg` | Blood `bgrep` | close port | fast `bgrep-rs` |
 |---|---:|---:|---:|---:|
-| regex, one thread, 50 MB log | 54844.4 ± 4.8 | 6739.2 ± 105.2 | 7056.0 ± 18.6 | 55869.6 ± 16.6 |
-| count `ERROR`, one thread | 53686.0 ± 1058.6 | 6249.6 ± 92.9 | 3182.4 ± 42.7 | 51035.6 ± 1104.1 |
-| count `ERROR`, multi-thread | 54282.4 ± 641.5 | 7736.0 ± 147.2 | 4990.0 ± 196.1 | 51328.8 ± 1991.2 |
+| regex, one thread, 50 MB log | 54846.8 ± 6.3 | 6768.4 ± 87.9 | 7142.4 ± 23.4 | 55878.0 ± 17.8 |
+| count `ERROR`, one thread | 53893.2 ± 988.1 | 6105.2 ± 127.7 | 3289.6 ± 53.7 | 51432.8 ± 984.9 |
+| count `ERROR`, multi-thread | 54087.6 ± 856.2 | 7754.0 ± 164.8 | 4131.6 ± 119.7 | 52153.2 ± 644.6 |
 
 On the 50 MB log, the close port streams like Blood `bgrep` and stays near 3–7 MiB resident. The fast implementation memory-maps the file, like `rg`, and sits near 50 MiB.
 
@@ -52,15 +52,17 @@ On the 50 MB log, the close port streams like Blood `bgrep` and stays near 3–7
 
 Blood `bgrep` is faster than ripgrep on most of the multi-thread rows. That part matches the public claim.
 
-The close port now sits near Blood `bgrep` on most rows. The one-thread `ERROR` count is 11.654 ± 0.268 ms for the close port and 11.071 ± 0.374 ms for Blood `bgrep`. The earlier first port was 42.629 ms on that row. The remaining gaps are the one-thread regex search, where the close port is still slower than ripgrep, and the multi-thread `ERROR` count, where Blood `bgrep` is still ahead of the close port.
+The close port now copies Blood's remaining search-engine strategy around a Rust verifier: primary hints `svc-00` through `svc-15`, secondary required literals `ms=8` and `ms=9`, adaptive dispatch after dense hits, AVX2 newline and pair scans, and pair-probe literal search. The one-thread regex row moved from 101.656 ms to 38.157 ms. On this machine that row is faster than Blood `bgrep`, ripgrep, and the fast Rust implementation.
 
-The fast implementation is faster than ripgrep on these rows, and in this measurement it is faster than Blood `bgrep` as well. Blood is not required to reach that speed.
+The close port remains near Blood `bgrep` on the one-thread `ERROR` count: 11.781 ± 0.597 ms against 11.395 ± 0.381 ms. The multi-thread `ERROR` count is 5.567 ± 1.183 ms against Blood's 4.851 ± 0.540 ms.
+
+The fast implementation is faster than ripgrep on these rows. On the regex row, the close port is faster than the fast implementation in this measurement, because the close port now uses Blood's rarer `ms=8` / `ms=9` plan.
 
 The careful conclusion is limited:
 
-- The close port shows that Blood's streaming strategy can be written in Rust, match ripgrep's output, and reach Blood-like times on most of these rows.
-- The close port still uses `memchr` and the `regex` crate in place of Blood's SIMD kernels and regex engine.
-- The fast implementation shows that a different Rust strategy can beat both ripgrep and Blood `bgrep` on these workloads.
+- The close port follows Blood's streaming, prefilter, required-literal ranking, adaptive regex dispatch, count, walk, and ignore strategy.
+- Candidate regex lines are still verified with the `regex` crate. Blood's own regex compiler and DFA are unfinished.
+- A close port that copies Blood's strategy can beat Blood `bgrep` on a row. That supports the claim that strategy and engineering matter, and it does not by itself prove a language result.
 - Neither result settles the same question for `bjq`, `bsed`, `bsort`, or the other Blood tools.
 
 ## What would change the conclusion

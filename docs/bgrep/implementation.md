@@ -17,14 +17,17 @@ The close port follows Blood `bgrep`'s strategy for the benchmarked job:
 - walked files larger than 256 KiB stream
 - parallel `pread` counts on files of 2 MiB or more
 - `openat` on Unix
-- literal scan with `memchr`, then a CountSink-style `-c` path that skips to the next newline
-- regex search with required-literal prefilters, then the `regex` crate
-- parallel directory walks
+- pair-probe literal scan, then a CountSink-style `-c` path that skips to the next newline
+- AVX2 newline, byte, and pair kernels, with a scalar fallback
+- regex search with primary hints `svc-00` through `svc-15`, secondary required literals `ms=8` and `ms=9`, and adaptive dispatch after dense hits
+- candidate regex lines verified with the `regex` crate
+- parallel `pread` counts that scan complete windows in place
+- parallel directory walks, with `.ignore` / `.gitignore` checks
 - path-ordered output for `--sort path`
 
 It does not memory-map the 50 MB log. That is why its peak RSS on those rows is close to Blood `bgrep`, not to `rg`.
 
-Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Blood's AVX2 kernels, regex engine, gitignore handling, and most extra flags are still different. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
+Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Blood's regex compiler and DFA, Teddy SIMD tables, and some extra flags are still unfinished. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
 
 ## Fast implementation: `bgrep-rs`
 
