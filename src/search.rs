@@ -1,6 +1,29 @@
+use std::cell::RefCell;
+
 use crate::cli::Mode;
 use crate::matcher::Matcher;
 use crate::output::OutBuf;
+
+thread_local! {
+    static FINDER: RefCell<Option<(Vec<u8>, memchr::memmem::Finder<'static>)>> =
+        RefCell::new(None);
+}
+
+fn with_literal_finder<T>(needle: &[u8], f: impl FnOnce(&memchr::memmem::Finder<'_>) -> T) -> T {
+    FINDER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let rebuild = slot
+            .as_ref()
+            .map(|(cached, _)| cached.as_slice() != needle)
+            .unwrap_or(true);
+        if rebuild {
+            let owned = needle.to_vec();
+            let finder = memchr::memmem::Finder::new(&owned).into_owned();
+            *slot = Some((owned, finder));
+        }
+        f(&slot.as_ref().unwrap().1)
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SearchStats {
@@ -93,47 +116,51 @@ fn search_literal(
     if needle.is_empty() {
         return search_lines(data, &MatcherLiteralEmpty, mode, line_number, with_filename, path, out);
     }
-    let finder = memchr::memmem::Finder::new(needle);
-    let mut stats = SearchStats::default();
-    let mut pos = 0usize;
-    let mut line_no = 1u64;
-    let mut scanned = 0usize;
-    while pos < data.len() {
-        let Some(rel) = finder.find(&data[pos..]) else {
-            break;
-        };
-        let at = pos + rel;
-        let line_start = match memchr::memrchr(b'\n', &data[..at]) {
-            Some(i) => i + 1,
-            None => 0,
-        };
-        let line_end = match memchr::memchr(b'\n', &data[at..]) {
-            Some(i) => at + i,
-            None => data.len(),
-        };
-        stats.matched = true;
-        stats.count += 1;
-        match mode {
-            Mode::Count => {}
-            Mode::FilesWithMatches => return stats,
-            Mode::Lines => {
-                if line_number {
-                    line_no += count_nl(&data[scanned..line_start]);
-                    scanned = line_start;
+    with_literal_finder(needle, |finder| {
+        let mut stats = SearchStats::default();
+        let mut pos = 0usize;
+        let mut line_no = 1u64;
+        let mut scanned = 0usize;
+        while pos < data.len() {
+            let Some(rel) = finder.find(&data[pos..]) else {
+                break;
+            };
+            let at = pos + rel;
+            let line_start = match memchr::memrchr(b'\n', &data[..at]) {
+                Some(i) => i + 1,
+                None => 0,
+            };
+            let line_end = match memchr::memchr(b'\n', &data[at..]) {
+                Some(i) => at + i,
+                None => data.len(),
+            };
+            stats.matched = true;
+            stats.count += 1;
+            match mode {
+                Mode::Count => {}
+                Mode::FilesWithMatches => return stats,
+                Mode::Lines => {
+                    if line_number {
+                        line_no += count_nl(&data[scanned..line_start]);
+                        scanned = line_start;
+                    }
+                    out.write_line(
+                        with_filename,
+                        path,
+                        line_number,
+                        line_no,
+                        &data[line_start..line_end],
+                    );
                 }
-                out.write_line(with_filename, path, line_number, line_no, &data[line_start..line_end]);
             }
+            pos = if line_end < data.len() {
+                line_end + 1
+            } else {
+                data.len()
+            };
         }
-        pos = if line_end < data.len() {
-            line_end + 1
-        } else {
-            data.len()
-        };
-        if mode == Mode::Count {
-            // keep counting
-        }
-    }
-    stats
+        stats
+    })
 }
 
 fn search_regex(

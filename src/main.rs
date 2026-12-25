@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use cli::{Cli, Mode, SortMode};
-use fileio::{looks_binary, read_file, with_file_bytes};
+use fileio::{looks_binary, read_file, with_file_at, with_file_bytes};
 use matcher::Matcher;
 use output::{OutBuf, Printer};
 use search::{count_buf_parallel, search_buf};
@@ -69,11 +69,7 @@ fn run() -> Result<ExitCode, String> {
     let matched = if fused {
         search_fused(&paths, &matcher, &cli, &printer)?
     } else if sorted_fused {
-        let files = collect_files(&paths, &cli)?;
-        if files.is_empty() {
-            return Ok(ExitCode::from(1));
-        }
-        search_sorted_fused(&files, &matcher, &cli, &printer)?
+        search_sorted_walk(&paths, &matcher, &cli, &printer)?
     } else if files.len() == 1 {
         search_single(&files[0], &matcher, &cli, &printer)?
     } else if cli.threads == 1 {
@@ -157,11 +153,10 @@ fn search_fused(
 ) -> Result<bool, String> {
     let n = cli.threads.max(1);
     let matched = Arc::new(AtomicBool::new(false));
-    let stdout = Arc::new(Mutex::new(io::BufWriter::with_capacity(
-        64 * 1024,
-        io::stdout(),
-    )));
-    let queue = Arc::new(Mutex::new(Vec::<(std::path::PathBuf, String)>::new()));
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let stacks: Arc<Vec<Mutex<Vec<(std::path::PathBuf, String)>>>> =
+        Arc::new((0..n).map(|_| Mutex::new(Vec::new())).collect());
+    let wait_mu = Arc::new(Mutex::new(()));
     let cv = Arc::new(std::sync::Condvar::new());
     let pending = Arc::new(AtomicUsize::new(0));
     let mut explicit_files = Vec::new();
@@ -177,7 +172,7 @@ fn search_fused(
                 });
             }
         } else if meta.is_dir() {
-            queue
+            stacks[0]
                 .lock()
                 .map_err(|e| e.to_string())?
                 .push((path.to_path_buf(), walk::display_path(raw)));
@@ -189,10 +184,11 @@ fn search_fused(
     let printer = printer.clone();
     let cli = cli.clone();
     let mut handles = Vec::new();
-    for _ in 0..n {
+    for worker in 0..n {
         let matched = Arc::clone(&matched);
         let stdout = Arc::clone(&stdout);
-        let queue = Arc::clone(&queue);
+        let stacks = Arc::clone(&stacks);
+        let wait_mu = Arc::clone(&wait_mu);
         let cv = Arc::clone(&cv);
         let pending = Arc::clone(&pending);
         let matcher = matcher.clone();
@@ -200,26 +196,19 @@ fn search_fused(
         let cli = cli.clone();
         handles.push(thread::spawn(move || -> Result<(), String> {
             let mut out = OutBuf::new();
+            let mut local = Vec::<(std::path::PathBuf, String)>::new();
+            let mut file_display = String::with_capacity(256);
             loop {
                 if printer.quiet && matched.load(Ordering::Relaxed) {
-                    break;
-                }
-                let job = {
-                    let mut q = queue.lock().map_err(|e| e.to_string())?;
-                    loop {
-                        if let Some(job) = q.pop() {
-                            break Some(job);
-                        }
-                        if pending.load(Ordering::Relaxed) == 0 {
-                            break None;
-                        }
-                        q = cv.wait(q).map_err(|e| e.to_string())?;
-                    }
-                };
-                let Some((dir, display)) = job else {
+                    let _guard = wait_mu.lock().map_err(|e| e.to_string())?;
                     cv.notify_all();
                     break;
+                }
+                let job = take_walk_job(worker, &mut local, &stacks, &pending, &wait_mu, &cv)?;
+                let Some((dir, display)) = job else {
+                    break;
                 };
+                let dir_file = std::fs::File::open(&dir).ok();
                 let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 for entry in entries.filter_map(|e| e.ok()) {
                     let name = entry.file_name();
@@ -227,35 +216,56 @@ fn search_fused(
                     if !cli.hidden && name_str.starts_with('.') {
                         continue;
                     }
-                    let child_display = if display.is_empty() || display == "." {
-                        name_str.to_string()
-                    } else {
-                        format!("{display}/{name_str}")
-                    };
-                    let path = entry.path();
-                    let ty = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
+                    let ty = entry
+                        .file_type()
+                        .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
                     if ty.is_dir() {
-                        queue
-                            .lock()
-                            .map_err(|e| e.to_string())?
-                            .push((path, child_display));
+                        local.push((dir.join(&name), walk::child_display(&display, &name_str)));
                         pending.fetch_add(1, Ordering::Relaxed);
-                        cv.notify_one();
-                    } else if ty.is_file() && walk::file_allowed(&path, &child_display, &cli) {
-                        let file = SearchPath {
-                            fs_path: path,
-                            display: child_display,
-                        };
-                        if search_one_into(&file, &matcher, &cli, &printer, &mut out)? {
-                            matched.store(true, Ordering::Relaxed);
-                            if !printer.quiet && out.as_slice().len() >= 64 * 1024 {
-                                let mut lock = stdout.lock().map_err(|e| e.to_string())?;
-                                out.flush_to(&mut *lock).map_err(|e| e.to_string())?;
+                    } else if ty.is_file() {
+                        walk::fill_child_display(&mut file_display, &display, &name_str);
+                        if walk::file_allowed(std::path::Path::new(&name), &file_display, &cli) {
+                            let hit = if let Some(dir_file) = dir_file.as_ref() {
+                                search_at_into(
+                                    dir_file,
+                                    &dir,
+                                    &name,
+                                    &file_display,
+                                    &matcher,
+                                    &cli,
+                                    &printer,
+                                    &mut out,
+                                )?
+                            } else {
+                                let file = SearchPath {
+                                    fs_path: dir.join(&name),
+                                    display: file_display.clone(),
+                                };
+                                search_one_into(&file, &matcher, &cli, &printer, &mut out)?
+                            };
+                            if hit {
+                                matched.store(true, Ordering::Relaxed);
+                                if !printer.quiet && out.as_slice().len() >= 256 * 1024 {
+                                    let mut lock = stdout.lock().map_err(|e| e.to_string())?;
+                                    out.flush_to(&mut *lock).map_err(|e| e.to_string())?;
+                                }
                             }
                         }
                     }
                 }
+                if local.len() > 1 {
+                    let mut shared = stacks[worker].lock().map_err(|e| e.to_string())?;
+                    while local.len() > 1 {
+                        if let Some(job) = local.pop() {
+                            shared.push(job);
+                        }
+                    }
+                    drop(shared);
+                    let _guard = wait_mu.lock().map_err(|e| e.to_string())?;
+                    cv.notify_all();
+                }
                 if pending.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    let _guard = wait_mu.lock().map_err(|e| e.to_string())?;
                     cv.notify_all();
                 }
             }
@@ -279,6 +289,51 @@ fn search_fused(
     Ok(matched.load(Ordering::Relaxed) || explicit_hit)
 }
 
+fn take_walk_job(
+    worker: usize,
+    local: &mut Vec<(std::path::PathBuf, String)>,
+    stacks: &[Mutex<Vec<(std::path::PathBuf, String)>>],
+    pending: &AtomicUsize,
+    wait_mu: &Mutex<()>,
+    cv: &std::sync::Condvar,
+) -> Result<Option<(std::path::PathBuf, String)>, String> {
+    loop {
+        if let Some(job) = local.pop() {
+            return Ok(Some(job));
+        }
+        if let Some(job) = stacks[worker].lock().map_err(|e| e.to_string())?.pop() {
+            return Ok(Some(job));
+        }
+        for offset in 1..stacks.len() {
+            let victim = (worker + offset) % stacks.len();
+            if let Some(job) = stacks[victim].lock().map_err(|e| e.to_string())?.pop() {
+                return Ok(Some(job));
+            }
+        }
+        if pending.load(Ordering::Relaxed) == 0 {
+            return Ok(None);
+        }
+        let guard = wait_mu.lock().map_err(|e| e.to_string())?;
+        if pending.load(Ordering::Relaxed) == 0 {
+            return Ok(None);
+        }
+        // Recheck queues after parking so a publish cannot be missed.
+        let mut found = false;
+        for stack in stacks.iter() {
+            if !stack.lock().map_err(|e| e.to_string())?.is_empty() {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            continue;
+        }
+        let _ = cv
+            .wait_timeout(guard, std::time::Duration::from_millis(1))
+            .map_err(|e| e.to_string())?;
+    }
+}
+
 fn search_parallel(
     files: &[SearchPath],
     matcher: &Matcher,
@@ -288,10 +343,7 @@ fn search_parallel(
     let n = cli.threads.max(1).min(files.len());
     let next = Arc::new(AtomicUsize::new(0));
     let matched = Arc::new(AtomicBool::new(false));
-    let stdout = Arc::new(Mutex::new(io::BufWriter::with_capacity(
-        64 * 1024,
-        io::stdout(),
-    )));
+    let stdout = Arc::new(Mutex::new(io::stdout()));
     let matcher = matcher.clone();
     let printer = printer.clone();
     let cli = cli.clone();
@@ -318,7 +370,7 @@ fn search_parallel(
                 }
                 if search_one_into(&files[i], &matcher, &cli, &printer, &mut out)? {
                     matched.store(true, Ordering::Relaxed);
-                    if !printer.quiet && out.as_slice().len() >= 64 * 1024 {
+                    if !printer.quiet && out.as_slice().len() >= 256 * 1024 {
                         let mut lock = stdout.lock().map_err(|e| e.to_string())?;
                         out.flush_to(&mut *lock).map_err(|e| e.to_string())?;
                     }
@@ -339,68 +391,297 @@ fn search_parallel(
     Ok(matched.load(Ordering::Relaxed))
 }
 
+struct ReorderSink {
+    slots: Mutex<Vec<Option<Vec<u8>>>>,
+    next_emit: AtomicUsize,
+    emit_gate: Mutex<()>,
+}
+
+impl ReorderSink {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(Vec::new()),
+            next_emit: AtomicUsize::new(0),
+            emit_gate: Mutex::new(()),
+        }
+    }
+
+    fn alloc_seq(&self) -> usize {
+        let mut slots = self.slots.lock().unwrap();
+        let seq = slots.len();
+        slots.push(None);
+        seq
+    }
+
+    fn publish<W: Write>(&self, seq: usize, buf: Vec<u8>, quiet: bool, stdout: &Mutex<W>) {
+        {
+            let mut slots = self.slots.lock().unwrap();
+            slots[seq] = Some(buf);
+        }
+        // Collect and write under one gate so two workers cannot emit later
+        // sequence numbers before an earlier ready chunk reaches stdout.
+        let _gate = self.emit_gate.lock().unwrap();
+        let mut ready = Vec::new();
+        {
+            let mut slots = self.slots.lock().unwrap();
+            let mut emit = self.next_emit.load(Ordering::Relaxed);
+            while emit < slots.len() {
+                match slots[emit].take() {
+                    Some(chunk) => {
+                        ready.push(chunk);
+                        emit += 1;
+                    }
+                    None => break,
+                }
+            }
+            self.next_emit.store(emit, Ordering::Relaxed);
+        }
+        if quiet || ready.iter().all(|chunk| chunk.is_empty()) {
+            return;
+        }
+        let mut lock = stdout.lock().unwrap();
+        for chunk in ready {
+            if !chunk.is_empty() {
+                let _ = lock.write_all(&chunk);
+            }
+        }
+    }
+}
+
+enum SortItem {
+    File(SearchPath),
+    Dir {
+        path: std::path::PathBuf,
+        display: String,
+    },
+}
+
+fn list_sort_items(
+    dir: &std::path::Path,
+    display: &str,
+    cli: &Cli,
+) -> Result<Vec<SortItem>, String> {
+    let mut items = Vec::new();
+    for entry in walk::list_dir_sorted(dir, cli)? {
+        let name_str = entry.name.to_string_lossy();
+        let child_display = walk::child_display(display, &name_str);
+        let path = dir.join(&entry.name);
+        if entry.is_dir {
+            items.push(SortItem::Dir {
+                path,
+                display: child_display,
+            });
+        } else if entry.is_file && walk::file_allowed(&path, &child_display, cli) {
+            items.push(SortItem::File(SearchPath {
+                fs_path: path,
+                display: child_display,
+            }));
+        }
+    }
+    Ok(items)
+}
+
+fn expand_sort_frontier(items: Vec<SortItem>, cli: &Cli, target: usize) -> Result<Vec<SortItem>, String> {
+    let mut frontier = items;
+    while frontier.len() < target && frontier.iter().any(|item| matches!(item, SortItem::Dir { .. }))
+    {
+        let mut next = Vec::with_capacity(frontier.len() * 2);
+        for item in frontier {
+            match item {
+                SortItem::File(file) => next.push(SortItem::File(file)),
+                SortItem::Dir { path, display } => {
+                    next.extend(list_sort_items(&path, &display, cli)?);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(frontier)
+}
+
+fn search_sorted_subtree(
+    dir: &std::path::Path,
+    display: &str,
+    matcher: &Matcher,
+    cli: &Cli,
+    printer: &Printer,
+    out: &mut OutBuf,
+) -> Result<bool, String> {
+    let mut matched = false;
+    let dir_file = std::fs::File::open(dir).ok();
+    for entry in walk::list_dir_sorted(dir, cli)? {
+        let name_str = entry.name.to_string_lossy();
+        let child_display = walk::child_display(display, &name_str);
+        if entry.is_dir {
+            if search_sorted_subtree(&dir.join(&entry.name), &child_display, matcher, cli, printer, out)?
+            {
+                matched = true;
+            }
+        } else if entry.is_file
+            && walk::file_allowed(std::path::Path::new(&entry.name), &child_display, cli)
+        {
+            let hit = if let Some(dir_file) = dir_file.as_ref() {
+                search_at_into(
+                    dir_file,
+                    dir,
+                    &entry.name,
+                    &child_display,
+                    matcher,
+                    cli,
+                    printer,
+                    out,
+                )?
+            } else {
+                let file = SearchPath {
+                    fs_path: dir.join(&entry.name),
+                    display: child_display,
+                };
+                search_one_into(&file, matcher, cli, printer, out)?
+            };
+            if hit {
+                matched = true;
+            }
+        }
+    }
+    Ok(matched)
+}
+
+fn search_sorted_walk(
+    paths: &[String],
+    matcher: &Matcher,
+    cli: &Cli,
+    printer: &Printer,
+) -> Result<bool, String> {
+    let n = cli.threads.max(1);
+    let mut frontier = Vec::new();
+    for raw in paths {
+        let path = std::path::Path::new(raw);
+        let meta = std::fs::metadata(path).map_err(|e| format!("{raw}: {e}"))?;
+        if meta.is_file() {
+            if walk::file_allowed(path, raw, cli) {
+                frontier.push(SortItem::File(SearchPath {
+                    fs_path: path.to_path_buf(),
+                    display: walk::display_path(raw),
+                }));
+            }
+        } else if meta.is_dir() {
+            frontier.extend(list_sort_items(path, &walk::display_path(raw), cli)?);
+        } else {
+            return Err(format!("{raw}: not a file or directory"));
+        }
+    }
+    let frontier = expand_sort_frontier(frontier, cli, n.saturating_mul(8))?;
+    if frontier.is_empty() {
+        return Ok(false);
+    }
+
+    let sink = ReorderSink::new();
+    for _ in 0..frontier.len() {
+        sink.alloc_seq();
+    }
+
+    let matched = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let worker_err = Mutex::new(None::<String>);
+    let stdout = Mutex::new(io::BufWriter::with_capacity(64 * 1024, io::stdout()));
+    let workers = n.min(frontier.len());
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut out = OutBuf::new();
+                loop {
+                    if printer.quiet && matched.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let seq = next.fetch_add(1, Ordering::Relaxed);
+                    if seq >= frontier.len() {
+                        break;
+                    }
+                    let _ = out.take();
+                    let result = match &frontier[seq] {
+                        SortItem::File(file) => search_one_into(file, matcher, cli, printer, &mut out),
+                        SortItem::Dir { path, display } => {
+                            search_sorted_subtree(path, display, matcher, cli, printer, &mut out)
+                        }
+                    };
+                    match result {
+                        Ok(hit) => {
+                            if hit {
+                                matched.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        Err(err) => {
+                            let mut slot = worker_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                        }
+                    }
+                    sink.publish(seq, out.take(), printer.quiet, &stdout);
+                }
+            });
+        }
+    });
+
+    if let Some(err) = worker_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    if !printer.quiet {
+        let mut lock = stdout.lock().map_err(|e| e.to_string())?;
+        lock.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(matched.load(Ordering::Relaxed))
+}
+
 fn search_sorted_fused(
     files: &[SearchPath],
     matcher: &Matcher,
     cli: &Cli,
     printer: &Printer,
 ) -> Result<bool, String> {
+    if files.is_empty() {
+        return Ok(false);
+    }
     let n = cli.threads.max(1).min(files.len());
-    let next_emit = Arc::new(AtomicUsize::new(0));
-    let next_job = Arc::new(AtomicUsize::new(0));
-    let matched = Arc::new(AtomicBool::new(false));
-    let slots: Arc<Vec<Mutex<Option<Vec<u8>>>>> =
-        Arc::new((0..files.len()).map(|_| Mutex::new(None)).collect());
-    let stdout = Arc::new(Mutex::new(io::BufWriter::with_capacity(
-        64 * 1024,
-        io::stdout(),
-    )));
-    let matcher = matcher.clone();
-    let printer = printer.clone();
-    let cli = cli.clone();
-    let files: Arc<[SearchPath]> = Arc::from(files.to_vec());
+    let next_emit = AtomicUsize::new(0);
+    let next_job = AtomicUsize::new(0);
+    let matched = AtomicBool::new(false);
+    let slots: Vec<Mutex<Option<Vec<u8>>>> = (0..files.len()).map(|_| Mutex::new(None)).collect();
+    let stdout = Mutex::new(io::BufWriter::with_capacity(64 * 1024, io::stdout()));
 
     thread::scope(|scope| {
         for _ in 0..n {
-            let next_job = Arc::clone(&next_job);
-            let next_emit = Arc::clone(&next_emit);
-            let matched = Arc::clone(&matched);
-            let slots = Arc::clone(&slots);
-            let stdout = Arc::clone(&stdout);
-            let matcher = matcher.clone();
-            let printer = printer.clone();
-            let cli = cli.clone();
-            let files = Arc::clone(&files);
-            scope.spawn(move || {
+            scope.spawn(|| {
+                let mut out = OutBuf::new();
                 loop {
                     let i = next_job.fetch_add(1, Ordering::Relaxed);
                     if i >= files.len() {
                         break;
                     }
-                    let mut out = OutBuf::new();
-                    let hit = search_one_into(&files[i], &matcher, &cli, &printer, &mut out)
-                        .unwrap_or(false);
+                    let _ = out.take();
+                    let hit =
+                        search_one_into(&files[i], matcher, cli, printer, &mut out).unwrap_or(false);
                     if hit {
                         matched.store(true, Ordering::Relaxed);
                     }
-                    *slots[i].lock().unwrap() = Some(out.as_slice().to_vec());
+                    *slots[i].lock().unwrap() = Some(out.take());
                     if !printer.quiet {
                         loop {
                             let e = next_emit.load(Ordering::Relaxed);
                             if e >= files.len() {
                                 break;
                             }
-                            let buf = {
-                                let ready = slots[e].lock().unwrap();
-                                match ready.as_ref() {
-                                    Some(buf) => buf.clone(),
-                                    None => break,
-                                }
-                            };
+                            let mut ready = slots[e].lock().unwrap();
+                            if ready.is_none() {
+                                break;
+                            }
                             if next_emit
                                 .compare_exchange(e, e + 1, Ordering::Relaxed, Ordering::Relaxed)
                                 .is_ok()
                             {
+                                let buf = ready.take().unwrap();
+                                drop(ready);
                                 if !buf.is_empty() {
                                     let mut lock = stdout.lock().unwrap();
                                     let _ = lock.write_all(&buf);
@@ -416,6 +697,19 @@ fn search_sorted_fused(
     });
 
     if !printer.quiet {
+        // Drain any slots the CAS loop missed after workers finished.
+        let mut e = next_emit.load(Ordering::Relaxed);
+        while e < files.len() {
+            if let Some(buf) = slots[e].lock().unwrap().take() {
+                if !buf.is_empty() {
+                    let mut lock = stdout.lock().map_err(|err| err.to_string())?;
+                    lock.write_all(&buf).map_err(|err| err.to_string())?;
+                }
+                e += 1;
+            } else {
+                break;
+            }
+        }
         let mut lock = stdout.lock().map_err(|e| e.to_string())?;
         lock.flush().map_err(|e| e.to_string())?;
     }
@@ -488,26 +782,59 @@ fn search_one_into(
     out: &mut OutBuf,
 ) -> Result<bool, String> {
     with_file_bytes(&file.fs_path, |data| {
-        if looks_binary(data) {
-            return Ok(false);
-        }
-        let stats = search_buf(
-            data,
-            matcher,
-            cli.mode,
-            printer.line_number,
-            printer.with_filename,
-            &file.display,
-            out,
-        );
-        if stats.matched && !printer.quiet {
-            match cli.mode {
-                Mode::Count => out.write_count(printer.with_filename, &file.display, stats.count),
-                Mode::FilesWithMatches => out.write_path_line(&file.display),
-                Mode::Lines => {}
-            }
-        }
-        Ok(stats.matched)
+        search_loaded(data, &file.display, matcher, cli, printer, out)
     })
     .map_err(|e| format!("{}: {e}", file.display))?
+}
+
+fn search_at_into(
+    dir_file: &std::fs::File,
+    dir_path: &std::path::Path,
+    name: &std::ffi::OsStr,
+    display: &str,
+    matcher: &Matcher,
+    cli: &Cli,
+    printer: &Printer,
+    out: &mut OutBuf,
+) -> Result<bool, String> {
+    #[cfg(unix)]
+    let loaded = with_file_at(dir_file, name, |data| {
+        search_loaded(data, display, matcher, cli, printer, out)
+    });
+    #[cfg(not(unix))]
+    let loaded = with_file_at(dir_path, name, |data| {
+        search_loaded(data, display, matcher, cli, printer, out)
+    });
+    let _ = (dir_file, dir_path);
+    loaded.map_err(|e| format!("{display}: {e}"))?
+}
+
+fn search_loaded(
+    data: &[u8],
+    display: &str,
+    matcher: &Matcher,
+    cli: &Cli,
+    printer: &Printer,
+    out: &mut OutBuf,
+) -> Result<bool, String> {
+    if looks_binary(data) {
+        return Ok(false);
+    }
+    let stats = search_buf(
+        data,
+        matcher,
+        cli.mode,
+        printer.line_number,
+        printer.with_filename,
+        display,
+        out,
+    );
+    if stats.matched && !printer.quiet {
+        match cli.mode {
+            Mode::Count => out.write_count(printer.with_filename, display, stats.count),
+            Mode::FilesWithMatches => out.write_path_line(display),
+            Mode::Lines => {}
+        }
+    }
+    Ok(stats.matched)
 }

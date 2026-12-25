@@ -16,6 +16,9 @@ memchr = "2.7"
 memmap2 = "0.9"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

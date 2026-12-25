@@ -44,7 +44,9 @@ pub fn collect_files(paths: &[String], cli: &Cli) -> Result<Vec<SearchPath>, Str
                 });
             }
         } else if meta.is_dir() {
-            if cli.threads > 1 {
+            // `--sort path` is DFS with each directory listing sorted by file name,
+            // matching `rg --sort path`. A parallel collect would scramble that order.
+            if cli.threads > 1 && cli.sort != SortMode::Path {
                 walk_dir_parallel(path, &display_path(raw), cli, &mut files)?;
             } else {
                 walk_dir(path, &display_path(raw), cli, &mut files)?;
@@ -53,10 +55,53 @@ pub fn collect_files(paths: &[String], cli: &Cli) -> Result<Vec<SearchPath>, Str
             return Err(format!("{raw}: not a file or directory"));
         }
     }
-    if cli.sort == SortMode::Path {
-        files.sort_by(|a, b| a.display.as_bytes().cmp(b.display.as_bytes()));
-    }
     Ok(files)
+}
+
+pub fn child_display(display: &str, name: &str) -> String {
+    let mut out = String::new();
+    fill_child_display(&mut out, display, name);
+    out
+}
+
+pub fn fill_child_display(out: &mut String, display: &str, name: &str) {
+    out.clear();
+    if display.is_empty() || display == "." {
+        out.push_str(name);
+    } else {
+        out.push_str(display);
+        out.push('/');
+        out.push_str(name);
+    }
+}
+
+pub struct ListedEntry {
+    pub name: std::ffi::OsString,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+pub fn list_dir_sorted(dir: &Path, cli: &Cli) -> Result<Vec<ListedEntry>, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let mut out = Vec::with_capacity(children.len());
+    for entry in children {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !cli.hidden && name_str.starts_with('.') {
+            continue;
+        }
+        let ty = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+        out.push(ListedEntry {
+            name,
+            is_dir: ty.is_dir(),
+            is_file: ty.is_file(),
+        });
+    }
+    Ok(out)
 }
 
 fn walk_dir_parallel(

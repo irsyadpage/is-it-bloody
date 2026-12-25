@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-const FLUSH_AT: usize = 64 * 1024;
+const FLUSH_AT: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct Printer {
@@ -60,6 +60,12 @@ impl OutBuf {
 
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
+    }
+
+    pub fn take(&mut self) -> Vec<u8> {
+        let mut next = Vec::with_capacity(self.buf.capacity().max(FLUSH_AT));
+        std::mem::swap(&mut self.buf, &mut next);
+        next
     }
 
     pub fn flush_to<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
