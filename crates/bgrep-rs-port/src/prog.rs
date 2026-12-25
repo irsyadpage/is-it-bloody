@@ -4,7 +4,7 @@
 
 use crate::unicode::{decode_scalar, fold_eq, is_word_char, property};
 
-const MAX_PROG: usize = 8192;
+const MAX_PROG: usize = 262_144;
 const PCRE_STEP_BUDGET: u32 = 2_000_000;
 
 #[derive(Clone, Debug)]
@@ -109,6 +109,7 @@ impl Program {
             ignore_case: opts.ignore_case,
             multiline: opts.multiline,
             dotall: opts.dotall,
+            verbose: false,
         };
         let ast = p.parse_alt()?;
         if p.i != p.bytes.len() {
@@ -225,6 +226,7 @@ struct Parser<'a> {
     ignore_case: bool,
     multiline: bool,
     dotall: bool,
+    verbose: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -250,9 +252,34 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn skip_verbose(&mut self) {
+        if !self.verbose {
+            return;
+        }
+        loop {
+            match self.peek() {
+                Some(b) if b.is_ascii_whitespace() => {
+                    self.i += 1;
+                }
+                Some(b'#') => {
+                    while let Some(c) = self.bump() {
+                        if c == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
     fn parse_concat(&mut self) -> Result<Ast, String> {
         let mut parts = Vec::new();
-        while let Some(b) = self.peek() {
+        loop {
+            self.skip_verbose();
+            let Some(b) = self.peek() else {
+                break;
+            };
             if b == b'|' || b == b')' {
                 break;
             }
@@ -385,7 +412,7 @@ impl<'a> Parser<'a> {
             Some(b')') | Some(b'|') => Err("unexpected meta".into()),
             Some(b'*') | Some(b'+') | Some(b'?') => Err("quantifier without atom".into()),
             Some(b) if b < 0x80 => Ok(self.literal_byte(b)),
-            Some(b) => {
+            Some(_) => {
                 self.i -= 1;
                 let (c, w) = decode_scalar(self.bytes, self.i).ok_or("bad utf-8 in pattern")?;
                 self.i += w;
@@ -442,15 +469,52 @@ impl<'a> Parser<'a> {
             self.i += 1;
             match self.bump() {
                 Some(b':') => {}
-                Some(b'i') | Some(b'm') | Some(b's') | Some(b'u') | Some(b'-') => {
+                Some(b'i') | Some(b'm') | Some(b's') | Some(b'u') | Some(b'x') | Some(b'-') => {
+                    self.i -= 1;
+                    let saved = (self.ignore_case, self.multiline, self.dotall, self.unicode, self.verbose);
+                    let mut negate = false;
                     while let Some(b) = self.peek() {
-                        if b == b':' || b == b')' {
-                            break;
+                        match b {
+                            b':' | b')' => break,
+                            b'-' => {
+                                negate = true;
+                                self.i += 1;
+                            }
+                            b'i' => {
+                                self.ignore_case = !negate;
+                                self.i += 1;
+                            }
+                            b'm' => {
+                                self.multiline = !negate;
+                                self.i += 1;
+                            }
+                            b's' => {
+                                self.dotall = !negate;
+                                self.i += 1;
+                            }
+                            b'u' => {
+                                self.unicode = !negate;
+                                self.i += 1;
+                            }
+                            b'x' => {
+                                self.verbose = !negate;
+                                self.i += 1;
+                            }
+                            _ => return Err("unsupported group".into()),
                         }
-                        self.i += 1;
                     }
                     if self.peek() == Some(b':') {
                         self.i += 1;
+                        let inner = self.parse_alt()?;
+                        if self.bump() != Some(b')') {
+                            return Err("unclosed group".into());
+                        }
+                        self.ignore_case = saved.0;
+                        self.multiline = saved.1;
+                        self.dotall = saved.2;
+                        self.unicode = saved.3;
+                        self.verbose = saved.4;
+                        return Ok(inner);
                     } else if self.peek() == Some(b')') {
                         self.i += 1;
                         return Ok(Ast::Empty);

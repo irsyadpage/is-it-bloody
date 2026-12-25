@@ -10,6 +10,10 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   files larger than 256 KiB stream, explicit files of 2 MiB or more stream.
   Thread-local reused buffers. `openat` on Unix. Windows still opens walked
   files by path.
+- Directory listing: on Unix, open a directory fd, read entries with
+  `getdents64` (Linux) or `fdopendir`/`readdir` (other Unix), classify
+  children with `fstatat`, and open child directories with `openat`. Ignore,
+  glob, and type filtering stay in place. Windows lists with `read_dir`.
 - Literal search: Blood `LitScanProbe` pair offsets (`find_pair_offsets`),
   adaptive rare-byte scan then two-byte probe, `lit_holds` verification.
   `-c` uses a CountSink-style path: find the needle, skip to the next
@@ -52,13 +56,15 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   the nine workloads uses this matcher.
 - PikeVM / ordered program: Unicode scalars, property classes (`\p{L}`,
   `\p{Greek}`, …), lazy and possessive repeats, captures, word boundaries,
-  and leftmost-first spans for `-o` / `-r`. Used when the ASCII DFA cannot
-  take the pattern.
+  inline flags (`(?i)`, `(?x)`, …), and leftmost-first spans for `-o` / `-r`.
+  Used when the ASCII DFA cannot take the pattern.
 - Unicode `-i` folds: simple case folding, including `ſ` (U+017F) with
   `s`/`S` and `K` (U+212A) with `k`/`K`.
 - PCRE-style path: `-P` / `--engine pcre2` / `--auto-hybrid-regex` compile a
   backtracking engine with lookahead, lookbehind, and backreferences. This
   is a ported engine, not a wrap of Blood or `rg`.
+- The close port compiles and matches with its own engines only. Literal
+  escaping for `-F` / `-x` is a local helper.
 - Suffix check: Blood `try_build_suffix_check` fixed-offset range test when
   there is a single leading hint and a plain suffix body.
 - Walk: `-j 1` searches while walking. Multi-thread unsorted walks run in
@@ -78,15 +84,20 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   `--passthru`, `--vimgrep`, `--column`, `-b`, `--heading`, `--trim`, `-M`,
   `--json`, `--stats`, `--count-matches`, `--include-zero`,
   `--files-without-match`, `--files`, `-0`, `--path-separator`, field
-  separators, `--color`/`--colors`/`--pretty` (piped default stays no
-  color), `-f`, `-G`, `-T`, `--iglob`, `--type-add`, `--type-clear`,
+  separators, `--color`/`--colors`/`--pretty`, `--hyperlink-format`,
+  `--no-config`, `-f`, `-G`, `-T`, `--iglob`, `--type-add`, `--type-clear`,
   `--type-list`, `-a`, `--binary`, `-z`, `-E`, `--mmap`/`--no-mmap`, and
-  `--cache`/`--no-cache`. Default piped stdout stays ripgrep-compatible for
-  the nine published workloads.
+  `--cache`/`--no-cache`. Config files come from `BGREP_CONFIG_PATH`, then
+  `RIPGREP_CONFIG_PATH`, unless `--no-config` is present. Default piped
+  stdout stays ripgrep-compatible for the nine published workloads.
 - Output: ripgrep-compatible piped lines. A single file omits the path.
   Directory search prints `path:` or `path:line:`. `-c` prints `path:count`.
   Binary files that match print ripgrep's `binary file matches` notice
   unless `-a` is set. Walked binary files stay skipped by default.
+  When color is on, path, line, column, match, and highlight roles are
+  painted with the `--colors` specs (defaults: magenta path, green line,
+  bold red match). `--hyperlink-format` wraps paths in OSC-8 `file://`
+  links when color is on. Piped default stays uncolored, matching `rg`.
 - `-E` encodings: auto, none, utf-8, utf-16, utf-16le, utf-16be, latin1,
   windows-1252.
 - `-z`: gzip and zstd decode in process; bzip2, xz, lz4, and compress use
@@ -96,8 +107,13 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   10 of them; macOS never maps). Named-file NUL checks stay on the first
   64 KiB. The nine workloads keep the previous default read path and
   stdout.
-- `--cache` / `BGREP_CACHE=1`: optional trigram skip. Default remains off,
-  matching Blood.
+- `--cache` / `BGREP_CACHE=1`: Blood `TFRGBGC2` on-disk snapshot with
+  inode-keyed 64-byte rows, trigram follower slots, racy-git checks on
+  `(dev, ino, mtime_ns, ctime_ns, size)`, and optional `DSN3` directory
+  snapshots. A skip happens only when live metadata still matches and a
+  required trigram is absent. Default remains off, matching Blood.
+  Cache files live under `BGREP_CACHE_DIR`, else `XDG_CACHE_HOME/bgrep`,
+  else `~/.cache/bgrep`, named `fragments-<dev>-<ino>.v2.bin`.
 - Parallel `pread` counts on files of 2 MiB or more use reused 256 KiB
   windows. A complete window is counted in place; only a leftover partial
   line is copied.
@@ -109,13 +125,8 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
 
 ## Still unfinished
 
-- Directory listing uses `std::fs::read_dir`. `getdents` is not required for
-  correctness.
-- The optional fragment cache is a conservative in-process trigram table,
-  not Blood's on-disk `TFRGBGC2` snapshot format.
-- `--colors` is accepted; piped output stays uncolored, matching `rg`.
-  Per-role ANSI painting beyond the default match color is not applied on a
-  pipe.
-- The `regex` crate remains only as a last-resort compiler when both the
-  byte DFA and the Pike/PCRE program refuse a pattern. Default search of
-  the nine workloads does not use it.
+- Windows has no `openat` / `getdents` / Unix `dev`+`ino`+`ctime`. Directory
+  listing and walked-file opens stay on `read_dir` and path opens. The
+  on-disk cache still writes the `TFRGBGC2` layout, using volume serial as
+  `dev`, file index as `ino`, last-write time as mtime, and creation time
+  as ctime. Blood itself disables the fragment cache on Windows.

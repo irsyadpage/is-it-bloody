@@ -25,13 +25,16 @@ The close port follows Blood `bgrep`'s strategy for the benchmarked job:
 - Pike and PCRE fallbacks for patterns the ASCII DFA cannot take
 - Unicode `-i` folds, multiline, context, encodings, and compressed-file search
 - parallel `pread` counts that scan complete windows in place
+- Unix directory walks with directory file descriptors and `getdents64`
+- optional Blood `TFRGBGC2` fragment cache, off by default
 - parallel directory walks, with `.ignore` / `.gitignore`, `.git/info/exclude`, and global gitignore checks
 - path-ordered output for `--sort path`
 - the Blood `cli.blood` flag surface, with default piped stdout still matching ripgrep
+- matching with the port's own DFA, Pike, and PCRE engines
 
 It does not memory-map the 50 MB log. That is why its peak RSS on those rows is close to Blood `bgrep`, not to `rg`.
 
-Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Directory listing still uses `read_dir`, and the optional cache is an in-process trigram table. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
+Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Windows still lists directories with `read_dir`, because that platform has no `openat` or `getdents`. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
 
 ## Fast implementation: `bgrep-rs`
 

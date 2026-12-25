@@ -36,7 +36,6 @@ dependencies = [
  "flate2",
  "libc",
  "memchr",
- "regex",
  "zstd",
 ]
 

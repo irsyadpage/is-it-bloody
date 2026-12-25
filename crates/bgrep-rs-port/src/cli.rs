@@ -1,6 +1,7 @@
 //! Command-line flags for Blood `bgrep` / ripgrep, including the remaining
 //! search, walk, and output switches the close port now honors.
 
+use crate::color::{apply_color_spec, regex_escape, ColorSpecs};
 use crate::types::TypeTable;
 use crate::walk::GlobFilter;
 
@@ -239,6 +240,8 @@ pub struct Cli {
     pub field_context_sep: Vec<u8>,
     pub context_separator: Option<String>,
     pub color: ColorWhen,
+    pub colors: ColorSpecs,
+    pub hyperlink: bool,
     pub pretty: bool,
     pub multiline: bool,
     pub multiline_dotall: bool,
@@ -536,7 +539,8 @@ impl Cli {
                         cli.color = parse_color(&v)?;
                     }
                     "--colors" => {
-                        let _ = take_value(&args, &mut i, inline, "--colors")?;
+                        let v = take_value(&args, &mut i, inline, "--colors")?;
+                        apply_color_spec(&mut cli.colors, &v)?;
                     }
                     "--path-separator" => {
                         let v = take_value(&args, &mut i, inline, "--path-separator")?;
@@ -555,7 +559,8 @@ impl Cli {
                         cli.context_separator = Some(v);
                     }
                     "--hyperlink-format" => {
-                        let _ = take_value(&args, &mut i, inline, "--hyperlink-format")?;
+                        let v = take_value(&args, &mut i, inline, "--hyperlink-format")?;
+                        cli.hyperlink = parse_hyperlink(&v)?;
                     }
                     other => return Err(format!("unrecognized flag {other}")),
                 }
@@ -810,6 +815,8 @@ impl Cli {
             field_context_sep: b"-".to_vec(),
             context_separator: Some("--".to_string()),
             color: ColorWhen::Auto,
+            colors: ColorSpecs::default(),
+            hyperlink: false,
             pretty: false,
             multiline: false,
             multiline_dotall: false,
@@ -854,7 +861,8 @@ impl Cli {
             || self.path_separator.is_some()
             || self.field_match_sep != b":"
             || self.field_context_sep != b"-"
-            || self.color == ColorWhen::Always
+            || self.color_enabled()
+            || self.hyperlink
             || self.pretty
             || self.encoding != Encoding::Auto
             || self.search_zip
@@ -867,7 +875,7 @@ impl Cli {
         match self.color {
             ColorWhen::Always => true,
             ColorWhen::Never => false,
-            ColorWhen::Auto => false,
+            ColorWhen::Auto => stdout_is_tty(),
         }
     }
 }
@@ -890,7 +898,7 @@ fn join_patterns(pats: &[String], fixed: bool) -> String {
     }
     if fixed {
         pats.iter()
-            .map(|p| regex::escape(p))
+            .map(|p| regex_escape(p))
             .collect::<Vec<_>>()
             .join("|")
     } else {
@@ -999,6 +1007,150 @@ fn parse_engine(val: &str) -> Result<EngineKind, String> {
         "auto" => Ok(EngineKind::Auto),
         other => Err(format!("unrecognized regex engine '{other}'")),
     }
+}
+
+fn stdout_is_tty() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
+}
+
+fn parse_hyperlink(val: &str) -> Result<bool, String> {
+    if val == "none" {
+        Ok(false)
+    } else if val == "default"
+        || val == "file"
+        || val == "grep+"
+        || val == "kitty"
+        || val == "vscode"
+        || val == "vscode-insiders"
+        || val.starts_with("file://")
+    {
+        Ok(true)
+    } else {
+        Err(format!(
+            "invalid hyperlink format '{val}' (expected none or default)"
+        ))
+    }
+}
+
+pub fn argv_has_no_config(args: &[String]) -> bool {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg == "--no-config" {
+            return true;
+        }
+        if arg.starts_with("--") {
+            let (name, inline) = split_long(arg);
+            if inline.is_none() && long_flag_takes_value(name) {
+                skip_next = true;
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            let bytes = arg.as_bytes();
+            for k in 1..bytes.len() {
+                if short_flag_takes_value(bytes[k] as char) {
+                    skip_next = k + 1 == bytes.len();
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn long_flag_takes_value(name: &str) -> bool {
+    matches!(
+        name,
+        "--threads"
+            | "--sort"
+            | "--sortr"
+            | "--glob"
+            | "--glob-not"
+            | "--iglob"
+            | "--type"
+            | "--type-not"
+            | "--type-add"
+            | "--type-clear"
+            | "--regexp"
+            | "--file"
+            | "--ignore-file"
+            | "--max-count"
+            | "--max-depth"
+            | "--maxdepth"
+            | "--max-filesize"
+            | "--max-columns"
+            | "--replace"
+            | "--after-context"
+            | "--before-context"
+            | "--context"
+            | "--encoding"
+            | "--engine"
+            | "--color"
+            | "--colors"
+            | "--path-separator"
+            | "--field-match-separator"
+            | "--field-context-separator"
+            | "--context-separator"
+            | "--hyperlink-format"
+    )
+}
+
+fn short_flag_takes_value(c: char) -> bool {
+    matches!(c, 'j' | 'g' | 'G' | 't' | 'T' | 'e' | 'f' | 'E' | 'm' | 'd' | 'A' | 'B' | 'C' | 'M' | 'r')
+}
+
+pub fn load_config_args(args: &[String]) -> Result<Vec<String>, String> {
+    if argv_has_no_config(args) {
+        return Ok(args.to_vec());
+    }
+    let path = std::env::var("BGREP_CONFIG_PATH")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            std::env::var("RIPGREP_CONFIG_PATH")
+                .ok()
+                .filter(|p| !p.is_empty())
+        });
+    let Some(path) = path else {
+        return Ok(args.to_vec());
+    };
+    let raw = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("bgrep-rs: {path}: {e}\n").as_bytes(),
+            );
+            return Ok(args.to_vec());
+        }
+    };
+    let mut out = parse_config_bytes(&raw);
+    out.extend(args.iter().cloned());
+    Ok(out)
+}
+
+fn parse_config_bytes(raw: &[u8]) -> Vec<String> {
+    let start = if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        3
+    } else {
+        0
+    };
+    let text = String::from_utf8_lossy(&raw[start..]);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    out
 }
 
 fn parse_color(val: &str) -> Result<ColorWhen, String> {

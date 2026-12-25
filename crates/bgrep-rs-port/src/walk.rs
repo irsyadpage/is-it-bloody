@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{Cli, SortMode};
+use crate::dirent::{self, Dirent};
 use crate::ignore::skip_walk_entry;
 
 #[derive(Clone, Debug)]
@@ -132,41 +133,68 @@ pub fn list_dir_sorted(dir: &Path, cli: &Cli) -> Result<Vec<ListedEntry>, String
 }
 
 pub fn list_dir_sorted_at(dir: &Path, cli: &Cli, depth: usize) -> Result<Vec<ListedEntry>, String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-    children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let mut children = list_dir_raw(dir, cli)?;
+    children.sort_by(|a, b| a.name.cmp(&b.name));
     let mut out = Vec::with_capacity(children.len());
     for entry in children {
-        let name = entry.file_name();
-        let ty = entry
-            .file_type()
-            .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
-        let (is_dir, is_file) = entry_kind(&entry, ty, cli);
-        if skip_walk_entry(dir, &name, is_dir, cli) {
+        if skip_walk_entry(dir, &entry.name, entry.is_dir, cli) {
             continue;
         }
-        if is_dir && cli.max_depth.map(|m| depth >= m).unwrap_or(false) {
+        if entry.is_dir && cli.max_depth.map(|m| depth >= m).unwrap_or(false) {
             continue;
         }
-        if is_dir && cli.one_file_system && crosses_fs(dir, &entry.path()) {
+        if entry.is_dir && cli.one_file_system && crosses_fs(dir, &dir.join(&entry.name)) {
             continue;
         }
         out.push(ListedEntry {
-            name,
-            is_dir,
-            is_file,
+            name: entry.name,
+            is_dir: entry.is_dir,
+            is_file: entry.is_file,
         });
     }
     Ok(out)
 }
 
-fn entry_kind(entry: &fs::DirEntry, ty: fs::FileType, cli: &Cli) -> (bool, bool) {
-    if cli.follow {
-        let path = entry.path();
-        (path.is_dir(), path.is_file())
-    } else {
-        (ty.is_dir(), ty.is_file())
+pub fn list_dir_raw(dir: &Path, cli: &Cli) -> Result<Vec<Dirent>, String> {
+    if crate::cache::enabled(cli.cache) {
+        if let Some(snap) = crate::cache::probe_dir_snap(dir) {
+            let mut out = Vec::new();
+            for name in snap.dirs {
+                out.push(Dirent {
+                    name,
+                    is_dir: true,
+                    is_file: false,
+                    is_symlink: false,
+                });
+            }
+            for name in snap.files {
+                out.push(Dirent {
+                    name,
+                    is_dir: false,
+                    is_file: true,
+                    is_symlink: false,
+                });
+            }
+            return Ok(out);
+        }
     }
+    let entries = dirent::read_dir_entries(dir, cli.follow).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if crate::cache::enabled(cli.cache) {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for e in &entries {
+            if skip_walk_entry(dir, &e.name, e.is_dir, cli) {
+                continue;
+            }
+            if e.is_dir {
+                dirs.push(e.name.clone());
+            } else if e.is_file {
+                files.push(e.name.clone());
+            }
+        }
+        crate::cache::record_dir_snap(dir, &dirs, &files);
+    }
+    Ok(entries)
 }
 
 fn crosses_fs(parent: &Path, child: &Path) -> bool {
@@ -195,16 +223,14 @@ fn walk_dir_parallel(
     depth: usize,
     out: &mut Vec<SearchPath>,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let entries = list_dir_raw(dir, cli)?;
     let mut dirs = Vec::new();
-    for entry in entries.filter_map(|e| e.ok()) {
-        let name = entry.file_name();
+    for entry in entries {
+        let name = entry.name;
         let name_str = name.to_string_lossy();
-        let path = entry.path();
-        let ty = entry
-            .file_type()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let (is_dir, is_file) = entry_kind(&entry, ty, cli);
+        let path = dir.join(&name);
+        let is_dir = entry.is_dir;
+        let is_file = entry.is_file;
         if skip_walk_entry(dir, &name, is_dir, cli) {
             continue;
         }
@@ -264,22 +290,19 @@ fn walk_dir(
     depth: usize,
     out: &mut Vec<SearchPath>,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    let mut children = list_dir_raw(dir, cli)?;
     if cli.sort.is_path() {
-        children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        children.sort_by(|a, b| a.name.cmp(&b.name));
         if cli.sort.reverse() {
             children.reverse();
         }
     }
     for entry in children {
-        let name = entry.file_name();
+        let name = entry.name;
         let name_str = name.to_string_lossy();
-        let path = entry.path();
-        let ty = entry
-            .file_type()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let (is_dir, is_file) = entry_kind(&entry, ty, cli);
+        let path = dir.join(&name);
+        let is_dir = entry.is_dir;
+        let is_file = entry.is_file;
         if skip_walk_entry(dir, &name, is_dir, cli) {
             continue;
         }
@@ -428,5 +451,34 @@ pub fn display_path(raw: &str) -> String {
         raw.to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn listing_finds_the_same_files_as_a_recursive_read() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bgrep-walk-{n}"));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), b"a\n").unwrap();
+        fs::write(root.join("sub").join("b.txt"), b"b\n").unwrap();
+        let cli = Cli::default();
+        let files = collect_files(&[root.to_string_lossy().into_owned()], &cli).unwrap();
+        let mut names: Vec<_> = files.iter().map(|f| f.display.replace('\\', "/")).collect();
+        names.sort();
+        assert!(names.iter().any(|n| n.ends_with("a.txt")));
+        assert!(names.iter().any(|n| n.ends_with("sub/b.txt") || n.ends_with("sub\\b.txt")));
+        let listed = list_dir_raw(&root, &cli).unwrap();
+        assert!(listed.iter().any(|e| e.name == "a.txt" && e.is_file));
+        assert!(listed.iter().any(|e| e.name == "sub" && e.is_dir));
+        let _ = fs::remove_dir_all(&root);
     }
 }

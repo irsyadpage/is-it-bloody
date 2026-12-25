@@ -8,6 +8,8 @@
 mod alt;
 mod cache;
 mod cli;
+mod color;
+mod dirent;
 mod encoding;
 mod fileio;
 mod freq;
@@ -46,14 +48,19 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "bgrep-rs: {err}");
+            let quiet = std::env::args().any(|a| a == "--no-messages");
+            if !quiet {
+                let _ = writeln!(io::stderr(), "bgrep-rs: {err}");
+            }
             ExitCode::from(2)
         }
     }
 }
 
 fn run() -> Result<ExitCode, String> {
-    let cli = Cli::parse(std::env::args().skip(1))?;
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = cli::load_config_args(&raw)?;
+    let cli = Cli::parse(args)?;
     if cli.help {
         print!("{}", cli::HELP);
         return Ok(ExitCode::SUCCESS);
@@ -94,6 +101,7 @@ fn run() -> Result<ExitCode, String> {
     } else {
         cli.paths.clone()
     };
+    cache::begin(&cli, &matcher, &paths);
     let _mmap = fileio::resolve_mmap(cli.mmap, &paths);
     let _ = fileio::mmap_nul_limit(_mmap == crate::cli::MmapMode::Always);
     let search_roots_are_dirs = paths.iter().any(|p| std::path::Path::new(p).is_dir());
@@ -125,6 +133,7 @@ fn run() -> Result<ExitCode, String> {
             files
         };
         let matched = search_rich_files(&files, &matcher, &cli, with_filename)?;
+        cache::finish();
         return Ok(if matched { ExitCode::SUCCESS } else { ExitCode::from(1) });
     }
 
@@ -144,6 +153,7 @@ fn run() -> Result<ExitCode, String> {
         search_parallel(&files, &matcher, &cli, &printer)?
     };
 
+    cache::finish();
     Ok(if matched {
         ExitCode::SUCCESS
     } else {
@@ -198,7 +208,11 @@ fn search_sequential(
         if search_one_into(file, matcher, cli, printer, &mut out)? {
             matched = true;
         }
-        out.maybe_flush(&mut lock).map_err(|e| e.to_string())?;
+        if cli.line_buffered {
+            out.flush_to(&mut lock).map_err(|e| e.to_string())?;
+        } else {
+            out.maybe_flush(&mut lock).map_err(|e| e.to_string())?;
+        }
     }
     out.flush_to(&mut lock).map_err(|e| e.to_string())?;
     Ok(matched)
@@ -234,7 +248,11 @@ fn search_seq_walk(
         } else {
             return Err(format!("{raw}: not a file or directory"));
         }
-        out.maybe_flush(&mut lock).map_err(|e| e.to_string())?;
+        if cli.line_buffered {
+            out.flush_to(&mut lock).map_err(|e| e.to_string())?;
+        } else {
+            out.maybe_flush(&mut lock).map_err(|e| e.to_string())?;
+        }
     }
     out.flush_to(&mut lock).map_err(|e| e.to_string())?;
     Ok(matched)
@@ -253,7 +271,7 @@ fn search_seq_dir(
     let entries = if cli.sort == SortMode::Path {
         None
     } else {
-        Some(std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?)
+        Some(walk::list_dir_raw(dir, cli)?)
     };
     if cli.sort == SortMode::Path {
         for entry in walk::list_dir_sorted(dir, cli)? {
@@ -298,16 +316,13 @@ fn search_seq_dir(
         return Ok(matched);
     }
     let mut file_display = String::with_capacity(256);
-    for entry in entries.unwrap().filter_map(|e| e.ok()) {
-        let name = entry.file_name();
+    for entry in entries.unwrap() {
+        let name = entry.name;
         let name_str = name.to_string_lossy();
-        let ty = entry
-            .file_type()
-            .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
-        if ignore::skip_walk_entry(dir, &name, ty.is_dir(), cli) {
+        if ignore::skip_walk_entry(dir, &name, entry.is_dir, cli) {
             continue;
         }
-        if ty.is_dir() {
+        if entry.is_dir {
             if search_seq_dir(
                 &dir.join(&name),
                 &walk::child_display(display, &name_str),
@@ -318,7 +333,7 @@ fn search_seq_dir(
             )? {
                 matched = true;
             }
-        } else if ty.is_file() {
+        } else if entry.is_file {
             walk::fill_child_display(&mut file_display, display, &name_str);
             if walk::file_allowed(std::path::Path::new(&name), &file_display, cli) {
                 let hit = if let Some(dir_file) = dir_file.as_ref() {
@@ -412,20 +427,17 @@ fn search_fused(
                     break;
                 };
                 let dir_file = std::fs::File::open(&dir).ok();
-                let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                for entry in entries.filter_map(|e| e.ok()) {
-                    let name = entry.file_name();
+                let entries = walk::list_dir_raw(&dir, &cli)?;
+                for entry in entries {
+                    let name = entry.name;
                     let name_str = name.to_string_lossy();
-                    let ty = entry
-                        .file_type()
-                        .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
-                    if ignore::skip_walk_entry(&dir, &name, ty.is_dir(), &cli) {
+                    if ignore::skip_walk_entry(&dir, &name, entry.is_dir, &cli) {
                         continue;
                     }
-                    if ty.is_dir() {
+                    if entry.is_dir {
                         local.push((dir.join(&name), walk::child_display(&display, &name_str)));
                         pending.fetch_add(1, Ordering::Relaxed);
-                    } else if ty.is_file() {
+                    } else if entry.is_file {
                         walk::fill_child_display(&mut file_display, &display, &name_str);
                         if walk::file_allowed(std::path::Path::new(&name), &file_display, &cli) {
                             let hit = if let Some(dir_file) = dir_file.as_ref() {
@@ -926,8 +938,17 @@ fn search_one_into(
     printer: &Printer,
     out: &mut OutBuf,
 ) -> Result<bool, String> {
+    if cache::may_skip(&file.fs_path, matcher.hints(), cache::enabled(cli.cache)) {
+        return Ok(false);
+    }
     let mut handle = open_path(&file.fs_path).map_err(|e| format!("{}: {e}", file.display))?;
-    search_opened(&mut handle, true, &file.display, matcher, cli, printer, out)
+    let hit = search_opened(&mut handle, true, &file.display, matcher, cli, printer, out)?;
+    if cache::enabled(cli.cache) {
+        if let Ok(data) = std::fs::read(&file.fs_path) {
+            cache::remember(&file.fs_path, &data, true);
+        }
+    }
+    Ok(hit)
 }
 
 fn search_at_into(
@@ -940,12 +961,22 @@ fn search_at_into(
     printer: &Printer,
     out: &mut OutBuf,
 ) -> Result<bool, String> {
+    let fs_path = dir_path.join(name);
+    if cache::may_skip(&fs_path, matcher.hints(), cache::enabled(cli.cache)) {
+        return Ok(false);
+    }
     #[cfg(unix)]
     let mut handle = open_at(dir_file, name).map_err(|e| format!("{display}: {e}"))?;
     #[cfg(not(unix))]
-    let mut handle = open_path(&dir_path.join(name)).map_err(|e| format!("{display}: {e}"))?;
+    let mut handle = open_path(&fs_path).map_err(|e| format!("{display}: {e}"))?;
     let _ = (dir_file, dir_path);
-    search_opened(&mut handle, true, display, matcher, cli, printer, out)
+    let hit = search_opened(&mut handle, true, display, matcher, cli, printer, out)?;
+    if cache::enabled(cli.cache) {
+        if let Ok(data) = std::fs::read(&fs_path) {
+            cache::remember(&fs_path, &data, true);
+        }
+    }
+    Ok(hit)
 }
 
 fn apply_path_sep(path: &str, cli: &Cli) -> String {

@@ -164,6 +164,7 @@ fn search_multiline(
         write_match_line(
             out,
             cli,
+            matcher,
             with_filename,
             path,
             line_number_at(data, span.start),
@@ -249,7 +250,7 @@ fn print_lines(
     if cli.json {
         write_json_begin(out, path);
     } else if cli.heading == Some(true) && with_filename {
-        out.extend(path.as_bytes());
+        crate::color::push_path(out.buf_mut(), path, cli);
         out.push_byte(b'\n');
     }
     let context = cli.before > 0 || cli.after > 0;
@@ -290,6 +291,7 @@ fn print_lines(
                 write_match_line(
                     out,
                     cli,
+                    matcher,
                     with_filename && cli.heading != Some(true),
                     path,
                     line.line_no,
@@ -309,6 +311,7 @@ fn print_lines(
                 write_match_line(
                     out,
                     cli,
+                    matcher,
                     with_filename && cli.heading != Some(true),
                     path,
                     line.line_no,
@@ -404,6 +407,7 @@ fn replace_all(line: &[u8], matcher: &Matcher, repl: &str) -> Vec<u8> {
 fn write_match_line(
     out: &mut OutBuf,
     cli: &Cli,
+    matcher: &Matcher,
     with_filename: bool,
     path: &str,
     line_no: u64,
@@ -430,29 +434,43 @@ fn write_match_line(
         }
     }
     if with_filename {
-        out.extend(path.as_bytes());
+        crate::color::push_path(out.buf_mut(), path, cli);
         out.extend(&cli.field_match_sep);
     }
     if cli.line_number {
-        out.extend(line_no.to_string().as_bytes());
+        paint_number(out, cli, cli.colors.line, line_no);
         out.extend(&cli.field_match_sep);
     }
     if cli.column {
-        out.extend(column.to_string().as_bytes());
+        paint_number(out, cli, cli.colors.column, column);
         out.extend(&cli.field_match_sep);
     }
     if cli.byte_offset {
-        out.extend(offset.to_string().as_bytes());
+        paint_number(out, cli, cli.colors.column, offset);
         out.extend(&cli.field_match_sep);
     }
-    if cli.color_enabled() {
-        out.extend(b"\x1b[1;31m");
-        out.extend(&line);
-        out.extend(b"\x1b[0m");
+    let spans: Vec<(usize, usize)> = if cli.color_enabled() {
+        matcher
+            .find_all_spans(&line)
+            .into_iter()
+            .map(|s| (s.start, s.end))
+            .collect()
     } else {
-        out.extend(&line);
-    }
+        Vec::new()
+    };
+    let painted = crate::color::paint_line(cli, &line, &spans);
+    out.extend(&painted);
     out.push_byte(if cli.null_data { 0 } else { b'\n' });
+}
+
+fn paint_number(out: &mut OutBuf, cli: &Cli, spec: crate::color::ColorSpec, n: u64) {
+    if cli.color_enabled() && !spec.is_empty() {
+        crate::color::push_color_open(out.buf_mut(), spec);
+        out.extend(n.to_string().as_bytes());
+        crate::color::push_reset(out.buf_mut());
+    } else {
+        out.extend(n.to_string().as_bytes());
+    }
 }
 
 fn write_plain_line(
@@ -469,15 +487,15 @@ fn write_plain_line(
         &cli.field_match_sep
     };
     if with_filename {
-        out.extend(path.as_bytes());
+        crate::color::push_path(out.buf_mut(), path, cli);
         out.extend(sep);
     }
     if cli.line_number {
-        out.extend(line.line_no.to_string().as_bytes());
+        paint_number(out, cli, cli.colors.line, line.line_no);
         out.extend(sep);
     }
     if cli.byte_offset {
-        out.extend(line.start.to_string().as_bytes());
+        paint_number(out, cli, cli.colors.column, line.start as u64);
         out.extend(sep);
     }
     let mut body = line.body.to_vec();
@@ -491,7 +509,7 @@ fn write_plain_line(
 
 fn write_count(out: &mut OutBuf, with_filename: bool, path: &str, count: u64, cli: &Cli) {
     if with_filename {
-        out.extend(path.as_bytes());
+        crate::color::push_path(out.buf_mut(), path, cli);
         if cli.null_sep {
             out.push_byte(0);
         } else {
@@ -503,7 +521,7 @@ fn write_count(out: &mut OutBuf, with_filename: bool, path: &str, count: u64, cl
 }
 
 fn write_path(out: &mut OutBuf, path: &str, cli: &Cli) {
-    out.extend(path.as_bytes());
+    crate::color::push_path(out.buf_mut(), path, cli);
     out.push_byte(if cli.null_sep { 0 } else { b'\n' });
 }
 
@@ -649,6 +667,19 @@ mod tests {
         let got = run(cli, b"hit\nmiss\n");
         assert!(got.contains("miss"));
         assert!(!got.contains("hit\n") || got.contains("miss"));
+    }
+
+    #[test]
+    fn color_always_emits_ansi_roles() {
+        let cli = Cli {
+            pattern: "hit".into(),
+            color: crate::cli::ColorWhen::Always,
+            line_number: true,
+            ..Cli::default()
+        };
+        let got = run(cli, b"hit\n");
+        assert!(got.contains("\u{1b}["), "expected ANSI codes, got {got:?}");
+        assert!(got.contains("hit"));
     }
 }
 

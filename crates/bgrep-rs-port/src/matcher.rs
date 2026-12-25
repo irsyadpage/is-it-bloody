@@ -3,12 +3,10 @@
 //! Plain literals use Blood's pair-probe scanner. Regex patterns compile
 //! leading hints, an optional `alt_req_plan`, and a suffix check, then verify
 //! candidate lines with the ported byte DFA, Pike/PCRE program, or anchored
-//! prefix matcher. The `regex` crate is kept only when those engines cannot
-//! compile the pattern.
-
-use regex::bytes::{Regex, RegexBuilder};
+//! prefix matcher.
 
 use crate::alt::AltPlan;
+use crate::color::regex_escape;
 use crate::cli::{Cli, EngineKind};
 use crate::freq::lit_is_rarer;
 use crate::literal::{make_lit_probe, LitScanProbe};
@@ -55,7 +53,6 @@ enum MatcherInner {
 enum RegexEngine {
     Byte(ByteMatcher),
     Prog(Program),
-    Crate(Regex),
 }
 
 impl RegexEngine {
@@ -77,24 +74,15 @@ impl RegexEngine {
             dotall: cli.multiline && cli.multiline_dotall,
             pcre: pcre || needs_pcre(pattern),
         };
-        if let Ok(prog) = Program::compile(pattern, &opts) {
-            return Ok(Self::Prog(prog));
-        }
-        let regex = RegexBuilder::new(pattern)
-            .case_insensitive(ignore_case)
-            .multi_line(cli.multiline)
-            .dot_matches_new_line(cli.multiline && cli.multiline_dotall)
-            .unicode(!cli.no_unicode)
-            .build()
-            .map_err(|e| format!("invalid pattern: {e}"))?;
-        Ok(Self::Crate(regex))
+        Program::compile(pattern, &opts)
+            .map(Self::Prog)
+            .map_err(|e| format!("invalid pattern: {e}"))
     }
 
     fn is_match(&self, line: &[u8]) -> bool {
         match self {
             Self::Byte(m) => m.is_match_line(line),
             Self::Prog(p) => p.is_match(line),
-            Self::Crate(re) => re.is_match(line),
         }
     }
 
@@ -123,16 +111,11 @@ impl RegexEngine {
                 None
             }
             Self::Prog(p) => p.find_at(line, from),
-            Self::Crate(re) => re.find_at(line, from).map(|m| Span {
-                start: m.start(),
-                end: m.end(),
-                caps: vec![Some((m.start(), m.end()))],
-            }),
         }
     }
 
     fn uses_crate(&self) -> bool {
-        matches!(self, Self::Crate(_))
+        false
     }
 
     fn program(&self) -> Option<&Program> {
@@ -154,7 +137,7 @@ impl Matcher {
         let mut pattern = cli.pattern.clone();
         if cli.line_regexp {
             if cli.fixed {
-                pattern = format!("^{}$", regex::escape(&pattern));
+                pattern = format!("^{}$", regex_escape(&pattern));
             } else {
                 pattern = format!("^(?:{})$", pattern);
             }
@@ -188,7 +171,7 @@ impl Matcher {
             && !cli.no_unicode
             && ascii_fold_risk(cli.pattern.as_bytes())
         {
-            let engine = RegexEngine::compile(&regex::escape(&cli.pattern), cli, true)?;
+            let engine = RegexEngine::compile(&regex_escape(&cli.pattern), cli, true)?;
             return Ok(Self {
                 inner: MatcherInner::Slow {
                     needle: cli.pattern.as_bytes().to_vec(),
@@ -231,7 +214,7 @@ impl Matcher {
         }
 
         let mut slow = if cli.fixed {
-            regex::escape(&cli.pattern)
+            regex_escape(&cli.pattern)
         } else {
             cli.pattern.clone()
         };
@@ -322,6 +305,10 @@ impl Matcher {
         }
     }
 
+    pub fn fold(&self) -> bool {
+        self.fold
+    }
+
     pub fn literal_probe(&self) -> Option<LitScanProbe> {
         match &self.inner {
             MatcherInner::Literal { probe, .. } => Some(*probe),
@@ -339,10 +326,6 @@ impl Matcher {
 
     pub fn anchored_skip(&self) -> usize {
         self.anchored_skip
-    }
-
-    pub fn fold(&self) -> bool {
-        self.fold
     }
 
     pub fn find_span(&self, line: &[u8], from: usize) -> Option<Span> {
@@ -1055,5 +1038,26 @@ mod tests {
         assert!(m.is_match(b"aXXb"));
         let spans = m.find_all_spans(b"aXXbYY");
         assert_eq!(spans[0].end, 4);
+    }
+
+    #[test]
+    fn previously_crate_only_verbose_and_word_boundary_match() {
+        let cli = crate::cli::Cli {
+            pattern: r"(?x)foo \s+ bar".into(),
+            ..crate::cli::Cli::default()
+        };
+        let m = crate::matcher::Matcher::new(&cli).unwrap();
+        assert!(!m.uses_regex_crate());
+        assert!(m.is_match(b"foo   bar"));
+        assert!(!m.is_match(b"foobar"));
+
+        let cli = crate::cli::Cli {
+            pattern: r"\bword\b".into(),
+            ..crate::cli::Cli::default()
+        };
+        let m = crate::matcher::Matcher::new(&cli).unwrap();
+        assert!(!m.uses_regex_crate());
+        assert!(m.is_match(b"a word here"));
+        assert!(!m.is_match(b"sword"));
     }
 }

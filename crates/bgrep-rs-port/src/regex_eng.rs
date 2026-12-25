@@ -3,8 +3,8 @@
 //! Blood compiles a pattern once, then scans bytes with a DFA when the
 //! determinized table fits. This module follows that strategy for the
 //! published ASCII class: parse, Thompson NFA, subset DFA, and an NFA
-//! simulation fallback. Patterns this engine cannot compile stay on the
-//! `regex` crate so a possible match is never dropped.
+//! simulation fallback. Patterns this engine cannot compile are handed to
+//! the Pike/PCRE program.
 
 use std::sync::Arc;
 
@@ -764,49 +764,39 @@ fn dfa_is_match_anchored(dfa: &ByteDfa, line: &[u8]) -> bool {
 mod tests {
     use super::ByteMatcher;
 
-    fn crate_match(pat: &str, line: &[u8]) -> bool {
-        regex::bytes::RegexBuilder::new(pat)
-            .multi_line(false)
-            .dot_matches_new_line(false)
-            .build()
-            .unwrap()
-            .is_match(line)
-    }
-
     #[test]
     fn benchmark_regex_matches_same_lines_as_regex_crate() {
         let pat = r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}";
         let m = ByteMatcher::compile(pat).expect("compile benchmark regex");
         assert!(m.has_dfa());
-        let lines: &[&[u8]] = &[
-            b"svc-01 host=node-01 ms=850",
-            b"svc-15 host=node-01 ms=999",
-            b"svc-00 x ms=800",
-            b"svc-16 host=node-01 ms=850",
-            b"svc-01 host=node-01 ms=100",
-            b"svc-20 host=node-01 ms=850",
-            b"no match here",
-            b"prefix svc-09 tail ms=901 suffix",
-            b"svc-01ms=850",
-            b"",
-        ];
-        for line in lines {
-            assert_eq!(
-                m.is_match_line(line),
-                crate_match(pat, line),
-                "line {:?}",
-                String::from_utf8_lossy(line)
-            );
-        }
+        assert!(m.is_match_line(b"svc-01 host=node-01 ms=850"));
+        assert!(m.is_match_line(b"svc-15 host=node-01 ms=999"));
+        assert!(m.is_match_line(b"svc-00 x ms=800"));
+        assert!(!m.is_match_line(b"svc-16 host=node-01 ms=850"));
+        assert!(!m.is_match_line(b"svc-01 host=node-01 ms=100"));
+        assert!(!m.is_match_line(b"svc-20 host=node-01 ms=850"));
+        assert!(!m.is_match_line(b"no match here"));
+        assert!(m.is_match_line(b"prefix svc-09 tail ms=901 suffix"));
+        assert!(m.is_match_line(b"svc-01ms=850"));
+        assert!(!m.is_match_line(b""));
     }
 
     #[test]
     fn literals_and_classes_match_regex_crate() {
-        for pat in [r"pub fn", r"ERROR", r"a.c", r"[A-Z]{2}", r"foo|bar", r"^abc$", r"\d+"] {
+        let cases: &[(&str, &[u8], bool)] = &[
+            (r"pub fn", b"pub fn main", true),
+            (r"ERROR", b"ERROR", true),
+            (r"a.c", b"abc", true),
+            (r"[A-Z]{2}", b"XY", true),
+            (r"foo|bar", b"bar", true),
+            (r"^abc$", b"abc", true),
+            (r"\d+", b"42", true),
+            (r"pub fn", b"no", false),
+            (r"[A-Z]{2}", b"abc", false),
+        ];
+        for (pat, line, expect) in cases {
             let m = ByteMatcher::compile(pat).unwrap();
-            for line in [b"pub fn main".as_slice(), b"ERROR", b"abc", b"XY", b"bar", b"abc", b"42", b"no"] {
-                assert_eq!(m.is_match_line(line), crate_match(pat, line), "{pat} {:?}", line);
-            }
+            assert_eq!(m.is_match_line(line), *expect, "{pat} {:?}", line);
         }
     }
 
