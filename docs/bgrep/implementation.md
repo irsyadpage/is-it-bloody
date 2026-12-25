@@ -43,13 +43,16 @@ Where the languages differ, the port uses the Rust primitive for the same job. I
 
 - Literal search with `memchr`
 - Regex search with the `regex` crate and a literal prefilter
+- `-P` lookaround and backreferences through `fancy-regex`
 - Memory mapping for large files
 - Parallel directory walks
 - Path-ordered output for `--sort path`
 - Buffered stdout
+- The Blood `bgrep` / ripgrep flag surface, including ignore files, encodings, compressed search, JSON, context, and replace
+- An optional `--cache` skip table that drops a file only when a required literal is absent and the file stamp is unchanged
 
 Those choices overlap with Blood in places and differ in others. The fast implementation is allowed to use a different I/O path.
 
 ## Shared limits
 
-Neither program is a complete ripgrep clone. The close port applies `.ignore`, `.gitignore`, `.git/info/exclude`, and global gitignore rules during the walk. The benchmark workloads used here do not depend on ignore files.
+Both programs apply `.ignore`, `.gitignore`, `.git/info/exclude`, and global gitignore rules during the walk. The benchmark workloads used here do not depend on ignore files.

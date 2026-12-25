@@ -10,8 +10,26 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use memmap2::Mmap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const READ_BLOCK: usize = 64 * 1024;
+static MMAP_NEVER: AtomicBool = AtomicBool::new(false);
+static MMAP_ALWAYS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_mmap_policy(never: bool, always: bool) {
+    MMAP_NEVER.store(never, Ordering::Relaxed);
+    MMAP_ALWAYS.store(always, Ordering::Relaxed);
+}
+
+fn mmap_allowed(len_hint: usize) -> bool {
+    if MMAP_NEVER.load(Ordering::Relaxed) {
+        return false;
+    }
+    if MMAP_ALWAYS.load(Ordering::Relaxed) {
+        return true;
+    }
+    len_hint >= READ_BLOCK
+}
 
 thread_local! {
     static READ_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256 * 1024));
@@ -62,11 +80,13 @@ fn read_opened(mut file: File) -> io::Result<FileBytes> {
         let mut buf = slot.borrow_mut();
         buf.clear();
         let n = read_block(&mut file, &mut buf, READ_BLOCK)?;
-        if n < READ_BLOCK {
+        if n < READ_BLOCK && !MMAP_ALWAYS.load(Ordering::Relaxed) {
             return Ok(FileBytes::Owned(buf.clone()));
         }
-        if let Ok(map) = unsafe { Mmap::map(&file) } {
-            return Ok(FileBytes::Map(map));
+        if mmap_allowed(n) {
+            if let Ok(map) = unsafe { Mmap::map(&file) } {
+                return Ok(FileBytes::Map(map));
+            }
         }
         file.read_to_end(&mut buf)?;
         Ok(FileBytes::Owned(buf.clone()))

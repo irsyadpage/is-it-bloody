@@ -144,7 +144,7 @@ fn search_literal(
             match mode {
                 Mode::Count => {}
                 Mode::FilesWithMatches => return stats,
-                Mode::Lines => {
+                Mode::Lines | Mode::CountMatches | Mode::FilesWithoutMatch | Mode::Files => {
                     if line_number {
                         line_no += count_nl(&data[scanned..line_start]);
                         scanned = line_start;
@@ -211,7 +211,7 @@ fn search_regex(
         match mode {
             Mode::Count => {}
             Mode::FilesWithMatches => return stats,
-            Mode::Lines => {
+            Mode::Lines | Mode::CountMatches | Mode::FilesWithoutMatch | Mode::Files => {
                 if line_number {
                     line_no += count_nl(&data[scanned..line_start]);
                     scanned = line_start;
@@ -270,7 +270,7 @@ fn search_regex_prefilter(
             match mode {
                 Mode::Count => {}
                 Mode::FilesWithMatches => return stats,
-                Mode::Lines => {
+                Mode::Lines | Mode::CountMatches | Mode::FilesWithoutMatch | Mode::Files => {
                     if line_number {
                         line_no += count_nl(&data[scanned..line_start]);
                         scanned = line_start;
@@ -327,7 +327,9 @@ fn search_lines(
             match mode {
                 Mode::Count => {}
                 Mode::FilesWithMatches => return stats,
-                Mode::Lines => out.write_line(with_filename, path, line_number, line_no, line),
+                Mode::Lines | Mode::CountMatches | Mode::FilesWithoutMatch | Mode::Files => {
+                    out.write_line(with_filename, path, line_number, line_no, line)
+                }
             }
         }
         if rel.is_none() {

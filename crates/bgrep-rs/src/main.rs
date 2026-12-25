@@ -5,12 +5,19 @@
 //! job and tries to go as fast as Rust reasonably can. The close port of
 //! Blood's own strategy will live in a separate crate.
 
+mod cache;
 mod cli;
+mod color;
+mod encoding;
 mod fileio;
+mod ignore;
 mod matcher;
 mod output;
+mod rich;
 mod search;
+mod types;
 mod walk;
+mod zip;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -18,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cli::{Cli, Mode, SortMode};
+use cli::{Cli, Mode};
 use fileio::{looks_binary, read_file, with_file_at, with_file_bytes};
 use matcher::Matcher;
 use output::{OutBuf, Printer};
@@ -29,14 +36,19 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "bgrep-rs: {err}");
+            if !cli::argv_has_no_messages(&std::env::args().skip(1).collect::<Vec<_>>()) {
+                let _ = writeln!(io::stderr(), "bgrep-rs: {err}");
+            }
             ExitCode::from(2)
         }
     }
 }
 
 fn run() -> Result<ExitCode, String> {
-    let cli = Cli::parse(std::env::args().skip(1))?;
+    let run_start = std::time::Instant::now();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = cli::load_config_args(&raw)?;
+    let cli = Cli::parse(args)?;
     if cli.help {
         print!("{}", cli::HELP);
         return Ok(ExitCode::SUCCESS);
@@ -45,22 +57,86 @@ fn run() -> Result<ExitCode, String> {
         println!("bgrep-rs {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
+    if cli.type_list {
+        print!("{}", cli.type_table.list_text());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    fileio::set_mmap_policy(
+        cli.mmap == crate::cli::MmapMode::Never,
+        cli.mmap == crate::cli::MmapMode::Always,
+    );
+
+    if cli.files_mode || cli.mode == Mode::Files {
+        let paths = if cli.paths.is_empty() {
+            vec![".".to_string()]
+        } else {
+            cli.paths.clone()
+        };
+        let files = collect_files(&paths, &cli)?;
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        for file in &files {
+            let shown = apply_path_sep(&file.display, &cli);
+            let _ = lock.write_all(shown.as_bytes());
+            let _ = lock.write_all(if cli.null_sep { b"\0" } else { b"\n" });
+        }
+        return Ok(if files.is_empty() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
 
     let matcher = Matcher::new(&cli)?;
-    let paths = if cli.paths.is_empty() {
+    cache::open(cli.cache);
+    let implicit_root = cli.paths.is_empty();
+    let search_stdin = implicit_root && !cli.used_stdin_patterns && cli::stdin_is_readable();
+    if search_stdin {
+        let with_filename = cli.with_filename.unwrap_or(false);
+        let printer = Printer {
+            line_number: cli.line_number,
+            with_filename,
+            quiet: cli.quiet,
+        };
+        let matched = search_stdin_input(&matcher, &cli, &printer, run_start)?;
+        cache::flush();
+        return Ok(if matched {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    let paths = if implicit_root {
         vec![".".to_string()]
     } else {
         cli.paths.clone()
     };
     let search_roots_are_dirs = paths.iter().any(|p| std::path::Path::new(p).is_dir());
-    let fused = cli.threads > 1 && cli.sort != SortMode::Path && search_roots_are_dirs;
-    let sorted_fused = cli.threads > 1 && cli.sort == SortMode::Path && search_roots_are_dirs;
+    let rich = cli.needs_rich_search();
+    let fused = !rich
+        && cli.threads > 1
+        && !cli.sort.is_path()
+        && !cli.sort.is_time()
+        && search_roots_are_dirs
+        && cli.max_depth.is_none()
+        && !cli.follow
+        && !cli.one_file_system;
+    let sorted_fused = !rich
+        && cli.threads > 1
+        && cli.sort.is_path()
+        && search_roots_are_dirs
+        && cli.max_depth.is_none()
+        && !cli.follow
+        && !cli.one_file_system;
     let files = if fused || sorted_fused {
         Vec::new()
     } else {
         collect_files(&paths, &cli)?
     };
     if !fused && !sorted_fused && files.is_empty() {
+        cache::flush();
         return Ok(ExitCode::from(1));
     }
 
@@ -73,7 +149,14 @@ fn run() -> Result<ExitCode, String> {
         quiet: cli.quiet,
     };
 
-    let matched = if fused {
+    let matched = if rich {
+        let files = if files.is_empty() {
+            collect_files(&paths, &cli)?
+        } else {
+            files
+        };
+        search_rich_files(&files, &matcher, &cli, with_filename, run_start)?
+    } else if fused {
         search_fused(&paths, &matcher, &cli, &printer)?
     } else if sorted_fused {
         search_sorted_walk(&paths, &matcher, &cli, &printer)?
@@ -81,12 +164,13 @@ fn run() -> Result<ExitCode, String> {
         search_single(&files[0], &matcher, &cli, &printer)?
     } else if cli.threads == 1 {
         search_sequential(&files, &matcher, &cli, &printer)?
-    } else if cli.sort == SortMode::Path {
+    } else if cli.sort.is_path() {
         search_sorted_fused(&files, &matcher, &cli, &printer)?
     } else {
         search_parallel(&files, &matcher, &cli, &printer)?
     };
 
+    cache::flush();
     Ok(if matched {
         ExitCode::SUCCESS
     } else {
@@ -100,19 +184,32 @@ fn search_single(
     cli: &Cli,
     printer: &Printer,
 ) -> Result<bool, String> {
+    let needles = cache::required_needles(matcher);
+    if cli.cache && cache::can_skip(&file.fs_path, &needles) {
+        return Ok(false);
+    }
     let bytes = read_file(&file.fs_path).map_err(|e| format!("{}: {e}", file.display))?;
     let data = bytes.as_slice();
-    if looks_binary(data) {
+    if cli.cache {
+        cache::record(&file.fs_path, &needles, data);
+        if !needles.is_empty() && needles.iter().all(|n| memchr::memmem::find(data, n).is_none()) {
+            return Ok(false);
+        }
+    }
+    let binary = looks_binary(data) && !cli.text && !cli.null_data;
+    if binary && file.walked && !cli.binary {
         return Ok(false);
     }
     let mut out = OutBuf::new();
-    let stats = if cli.mode == Mode::Count && cli.threads > 1 {
+    out.set_line_buffered(cli.line_buffered);
+    let line_mode = cli.mode == Mode::Lines && !binary;
+    let stats = if cli.mode == Mode::Count && cli.threads > 1 && !binary {
         count_buf_parallel(data, matcher, cli.threads)
     } else {
         search_buf(
             data,
             matcher,
-            cli.mode,
+            if line_mode { Mode::Lines } else if cli.mode == Mode::Lines { Mode::Count } else { cli.mode },
             printer.line_number,
             printer.with_filename,
             &file.display,
@@ -122,7 +219,9 @@ fn search_single(
     if stats.matched && !printer.quiet {
         let stdout = io::stdout();
         let mut lock = stdout.lock();
-        if cli.mode == Mode::Count {
+        if binary && cli.mode == Mode::Lines {
+            write_binary_notice(&mut out, printer.with_filename, &file.display, data);
+        } else if cli.mode == Mode::Count {
             out.write_count(printer.with_filename, &file.display, stats.count);
         } else if cli.mode == Mode::FilesWithMatches {
             out.write_path_line(&file.display);
@@ -141,6 +240,7 @@ fn search_sequential(
     let stdout = io::stdout();
     let mut lock = stdout.lock();
     let mut out = OutBuf::new();
+    out.set_line_buffered(cli.line_buffered);
     let mut matched = false;
     for file in files {
         if search_one_into(file, matcher, cli, printer, &mut out)? {
@@ -176,6 +276,7 @@ fn search_fused(
                 explicit_files.push(SearchPath {
                     fs_path: path.to_path_buf(),
                     display: walk::display_path(raw),
+                    walked: false,
                 });
             }
         } else if meta.is_dir() {
@@ -203,6 +304,7 @@ fn search_fused(
         let cli = cli.clone();
         handles.push(thread::spawn(move || -> Result<(), String> {
             let mut out = OutBuf::new();
+            out.set_line_buffered(cli.line_buffered);
             let mut local = Vec::<(std::path::PathBuf, String)>::new();
             let mut file_display = String::with_capacity(256);
             loop {
@@ -220,12 +322,13 @@ fn search_fused(
                 for entry in entries.filter_map(|e| e.ok()) {
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
-                    if !cli.hidden && name_str.starts_with('.') {
-                        continue;
-                    }
                     let ty = entry
                         .file_type()
                         .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+                    let hidden = name_str.starts_with('.');
+                    if ignore::skip_walk_entry_hidden(&dir, &name, ty.is_dir(), &cli, hidden) {
+                        continue;
+                    }
                     if ty.is_dir() {
                         local.push((dir.join(&name), walk::child_display(&display, &name_str)));
                         pending.fetch_add(1, Ordering::Relaxed);
@@ -247,6 +350,7 @@ fn search_fused(
                                 let file = SearchPath {
                                     fs_path: dir.join(&name),
                                     display: file_display.clone(),
+                                    walked: true,
                                 };
                                 search_one_into(&file, &matcher, &cli, &printer, &mut out)?
                             };
@@ -367,6 +471,7 @@ fn search_parallel(
         let files = Arc::clone(&files);
         handles.push(thread::spawn(move || -> Result<(), String> {
             let mut out = OutBuf::new();
+            out.set_line_buffered(cli.line_buffered);
             loop {
                 if printer.quiet && matched.load(Ordering::Relaxed) {
                     break;
@@ -482,6 +587,7 @@ fn list_sort_items(
             items.push(SortItem::File(SearchPath {
                 fs_path: path,
                 display: child_display,
+                walked: true,
             }));
         }
     }
@@ -542,6 +648,7 @@ fn search_sorted_subtree(
                 let file = SearchPath {
                     fs_path: dir.join(&entry.name),
                     display: child_display,
+                    walked: true,
                 };
                 search_one_into(&file, matcher, cli, printer, out)?
             };
@@ -569,6 +676,7 @@ fn search_sorted_walk(
                 frontier.push(SortItem::File(SearchPath {
                     fs_path: path.to_path_buf(),
                     display: walk::display_path(raw),
+                    walked: false,
                 }));
             }
         } else if meta.is_dir() {
@@ -597,6 +705,7 @@ fn search_sorted_walk(
         for _ in 0..workers {
             scope.spawn(|| {
                 let mut out = OutBuf::new();
+                out.set_line_buffered(cli.line_buffered);
                 loop {
                     if printer.quiet && matched.load(Ordering::Relaxed) {
                         break;
@@ -661,6 +770,7 @@ fn search_sorted_fused(
         for _ in 0..n {
             scope.spawn(|| {
                 let mut out = OutBuf::new();
+                out.set_line_buffered(cli.line_buffered);
                 loop {
                     let i = next_job.fetch_add(1, Ordering::Relaxed);
                     if i >= files.len() {
@@ -730,8 +840,19 @@ fn search_one_into(
     printer: &Printer,
     out: &mut OutBuf,
 ) -> Result<bool, String> {
+    let needles = cache::required_needles(matcher);
+    if cli.cache && cache::can_skip(&file.fs_path, &needles) {
+        return Ok(false);
+    }
     with_file_bytes(&file.fs_path, |data| {
-        search_loaded(data, &file.display, matcher, cli, printer, out)
+        if cli.cache {
+            cache::record(&file.fs_path, &needles, data);
+            if !needles.is_empty() && needles.iter().all(|n| memchr::memmem::find(data, n).is_none())
+            {
+                return Ok(false);
+            }
+        }
+        search_loaded(data, &file.display, file.walked, matcher, cli, printer, out)
     })
     .map_err(|e| format!("{}: {e}", file.display))?
 }
@@ -746,13 +867,32 @@ fn search_at_into(
     printer: &Printer,
     out: &mut OutBuf,
 ) -> Result<bool, String> {
+    let path = dir_path.join(name);
+    let needles = cache::required_needles(matcher);
+    if cli.cache && cache::can_skip(&path, &needles) {
+        return Ok(false);
+    }
     #[cfg(unix)]
     let loaded = with_file_at(dir_file, name, |data| {
-        search_loaded(data, display, matcher, cli, printer, out)
+        if cli.cache {
+            cache::record(&path, &needles, data);
+            if !needles.is_empty() && needles.iter().all(|n| memchr::memmem::find(data, n).is_none())
+            {
+                return Ok(false);
+            }
+        }
+        search_loaded(data, display, true, matcher, cli, printer, out)
     });
     #[cfg(not(unix))]
     let loaded = with_file_at(dir_path, name, |data| {
-        search_loaded(data, display, matcher, cli, printer, out)
+        if cli.cache {
+            cache::record(&path, &needles, data);
+            if !needles.is_empty() && needles.iter().all(|n| memchr::memmem::find(data, n).is_none())
+            {
+                return Ok(false);
+            }
+        }
+        search_loaded(data, display, true, matcher, cli, printer, out)
     });
     let _ = (dir_file, dir_path);
     loaded.map_err(|e| format!("{display}: {e}"))?
@@ -761,29 +901,203 @@ fn search_at_into(
 fn search_loaded(
     data: &[u8],
     display: &str,
+    walked: bool,
     matcher: &Matcher,
     cli: &Cli,
     printer: &Printer,
     out: &mut OutBuf,
 ) -> Result<bool, String> {
-    if looks_binary(data) {
+    let binary = looks_binary(data) && !cli.text && !cli.null_data;
+    if binary && walked && !cli.binary {
         return Ok(false);
     }
+    let line_mode = cli.mode == Mode::Lines && !binary;
     let stats = search_buf(
         data,
         matcher,
-        cli.mode,
+        if line_mode {
+            Mode::Lines
+        } else if cli.mode == Mode::Lines {
+            Mode::Count
+        } else {
+            cli.mode
+        },
         printer.line_number,
         printer.with_filename,
         display,
         out,
     );
     if stats.matched && !printer.quiet {
-        match cli.mode {
-            Mode::Count => out.write_count(printer.with_filename, display, stats.count),
-            Mode::FilesWithMatches => out.write_path_line(display),
-            Mode::Lines => {}
+        if binary && cli.mode == Mode::Lines {
+            write_binary_notice(out, printer.with_filename, display, data);
+        } else {
+            match cli.mode {
+                Mode::Count | Mode::CountMatches => {
+                    out.write_count(printer.with_filename, display, stats.count)
+                }
+                Mode::FilesWithMatches | Mode::FilesWithoutMatch | Mode::Files => {
+                    out.write_path_line(display)
+                }
+                Mode::Lines => {}
+            }
         }
     }
     Ok(stats.matched)
+}
+
+fn write_binary_notice(out: &mut OutBuf, with_filename: bool, path: &str, data: &[u8]) {
+    let at = memchr::memchr(0, data).unwrap_or(0);
+    if with_filename {
+        out.extend(path.as_bytes());
+        out.extend(b": ");
+    }
+    out.extend(b"binary file matches (found \"\\0\" byte around offset ");
+    out.extend(at.to_string().as_bytes());
+    out.extend(b")\n");
+}
+
+fn apply_path_sep(path: &str, cli: &Cli) -> String {
+    if let Some(sep) = cli.path_separator {
+        path.replace(['/', '\\'], &(sep as char).to_string())
+    } else {
+        path.to_string()
+    }
+}
+
+fn decode_for_search(
+    path: &std::path::Path,
+    data: &[u8],
+    cli: &Cli,
+    walked: bool,
+) -> Result<Vec<u8>, String> {
+    let mut owned = data.to_vec();
+    if cli.search_zip && zip::looks_compressed(path, data.get(..8).unwrap_or(data)) {
+        owned = zip::decompress_bytes(path, data)?;
+    }
+    let _ = walked;
+    if cli.encoding != crate::cli::Encoding::Auto && cli.encoding != crate::cli::Encoding::None {
+        owned = encoding::decode(&owned, cli.encoding);
+    } else if cli.encoding == crate::cli::Encoding::Auto {
+        owned = encoding::decode(&owned, cli.encoding);
+    }
+    Ok(owned)
+}
+
+fn search_stdin_input(
+    matcher: &Matcher,
+    cli: &Cli,
+    printer: &Printer,
+    run_start: std::time::Instant,
+) -> Result<bool, String> {
+    let mut data = Vec::new();
+    io::Read::read_to_end(&mut io::stdin(), &mut data).map_err(|e| format!("<stdin>: {e}"))?;
+    data = decode_for_search(std::path::Path::new("<stdin>"), &data, cli, false)?;
+    let mut out = OutBuf::new();
+    out.set_line_buffered(cli.line_buffered);
+    let hit = if cli.needs_rich_search() {
+        let mut stats = rich::RunStats::default();
+        let matched = rich::search_rich(
+            &data,
+            matcher,
+            cli,
+            printer.with_filename,
+            "<stdin>",
+            true,
+            &mut out,
+            &mut stats,
+        );
+        if cli.json {
+            rich::write_json_summary(&mut out, &stats, rich::elapsed_ns_since(run_start));
+        } else if cli.stats && !cli.quiet {
+            rich::write_stats(&mut out, &stats);
+        }
+        matched
+    } else {
+        let stats = search_buf(
+            &data,
+            matcher,
+            cli.mode,
+            printer.line_number,
+            printer.with_filename,
+            "<stdin>",
+            &mut out,
+        );
+        if stats.matched && !printer.quiet {
+            match cli.mode {
+                Mode::Count | Mode::CountMatches => {
+                    out.write_count(printer.with_filename, "<stdin>", stats.count)
+                }
+                Mode::FilesWithMatches | Mode::FilesWithoutMatch | Mode::Files => {
+                    out.write_path_line("<stdin>")
+                }
+                Mode::Lines => {}
+            }
+        }
+        stats.matched
+    };
+    if !printer.quiet || cli.stats || cli.json {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        out.flush_to(&mut lock).map_err(|e| e.to_string())?;
+    }
+    Ok(hit)
+}
+
+fn search_rich_files(
+    files: &[SearchPath],
+    matcher: &Matcher,
+    cli: &Cli,
+    with_filename: bool,
+    run_start: std::time::Instant,
+) -> Result<bool, String> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    let mut out = OutBuf::new();
+    out.set_line_buffered(cli.line_buffered);
+    let mut stats = rich::RunStats::default();
+    let mut matched = false;
+    for file in files {
+        let mut owned = Vec::new();
+        if file.display == "<stdin>" || file.fs_path.as_os_str() == "-" {
+            io::Read::read_to_end(&mut io::stdin(), &mut owned)
+                .map_err(|e| format!("<stdin>: {e}"))?;
+        } else if cli.search_zip && zip::looks_compressed(&file.fs_path, &[]) {
+            zip::stream_decoded(&file.fs_path, file.walked, |chunk| {
+                owned.extend_from_slice(chunk);
+                Ok(())
+            })?;
+        } else {
+            let needles = cache::required_needles(matcher);
+            if cli.cache && cache::can_skip(&file.fs_path, &needles) {
+                continue;
+            }
+            owned = std::fs::read(&file.fs_path).map_err(|e| format!("{}: {e}", file.display))?;
+            if cli.cache {
+                cache::record(&file.fs_path, &needles, &owned);
+            }
+        }
+        let search_bytes = decode_for_search(&file.fs_path, &owned, cli, file.walked)?;
+        if rich::search_rich(
+            &search_bytes,
+            matcher,
+            cli,
+            with_filename,
+            &file.display,
+            !file.walked,
+            &mut out,
+            &mut stats,
+        ) {
+            matched = true;
+        }
+    }
+    if cli.json {
+        rich::write_json_summary(&mut out, &stats, rich::elapsed_ns_since(run_start));
+    } else if cli.stats && !cli.quiet {
+        rich::write_stats(&mut out, &stats);
+    }
+    if !cli.quiet || cli.stats || cli.json {
+        out.flush_to(&mut lock).map_err(|e| e.to_string())?;
+    }
+    Ok(matched
+        || (cli.mode == Mode::FilesWithoutMatch && stats.files_searched > stats.files_matched))
 }

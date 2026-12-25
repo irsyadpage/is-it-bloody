@@ -16,13 +16,19 @@ pub struct Printer {
 
 pub struct OutBuf {
     buf: Vec<u8>,
+    line_buffered: bool,
 }
 
 impl OutBuf {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(FLUSH_AT),
+            line_buffered: false,
         }
+    }
+
+    pub fn set_line_buffered(&mut self, on: bool) {
+        self.line_buffered = on;
     }
 
     pub fn write_line(
@@ -63,6 +69,18 @@ impl OutBuf {
         &self.buf
     }
 
+    pub fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+
+    pub fn extend(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn push_byte(&mut self, b: u8) {
+        self.buf.push(b);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
@@ -82,8 +100,11 @@ impl OutBuf {
     }
 
     pub fn maybe_flush<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.buf.len() >= FLUSH_AT {
+        if self.line_buffered || self.buf.len() >= FLUSH_AT {
             self.flush_to(out)?;
+            if self.line_buffered {
+                out.flush()?;
+            }
         }
         Ok(())
     }
