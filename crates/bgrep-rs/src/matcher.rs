@@ -1,3 +1,9 @@
+//! Literal and regex matching.
+//!
+//! Plain literals take a fast path. Other patterns use the `regex` crate.
+//! When a regex contains a required substring, that substring is kept as a
+//! prefilter so the full matcher runs only on candidate lines.
+
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::cli::Cli;

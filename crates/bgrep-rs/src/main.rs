@@ -1,3 +1,10 @@
+//! `bgrep-rs` is the fast Rust implementation of Blood `bgrep`.
+//!
+//! The benchmark asks whether Blood `bgrep` is fast because of the Blood
+//! language, or because of its search strategy. This program does the same
+//! job and tries to go as fast as Rust reasonably can. The close port of
+//! Blood's own strategy will live in a separate crate.
+
 mod cli;
 mod fileio;
 mod matcher;
@@ -711,64 +718,6 @@ fn search_sorted_fused(
             }
         }
         let mut lock = stdout.lock().map_err(|e| e.to_string())?;
-        lock.flush().map_err(|e| e.to_string())?;
-    }
-    Ok(matched.load(Ordering::Relaxed))
-}
-
-fn search_sorted(
-    files: &[SearchPath],
-    matcher: &Matcher,
-    cli: &Cli,
-    printer: &Printer,
-) -> Result<bool, String> {
-    let n = cli.threads.max(1).min(files.len());
-    let next = Arc::new(AtomicUsize::new(0));
-    let slots: Arc<Vec<Mutex<Vec<u8>>>> =
-        Arc::new((0..files.len()).map(|_| Mutex::new(Vec::new())).collect());
-    let matched = Arc::new(AtomicBool::new(false));
-    let matcher = matcher.clone();
-    let printer = printer.clone();
-    let cli = cli.clone();
-    let files: Arc<[SearchPath]> = Arc::from(files.to_vec());
-
-    let mut handles = Vec::with_capacity(n);
-    for _ in 0..n {
-        let next = Arc::clone(&next);
-        let slots = Arc::clone(&slots);
-        let matched = Arc::clone(&matched);
-        let matcher = matcher.clone();
-        let printer = printer.clone();
-        let cli = cli.clone();
-        let files = Arc::clone(&files);
-        handles.push(thread::spawn(move || -> Result<(), String> {
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= files.len() {
-                    break;
-                }
-                let mut out = OutBuf::new();
-                if search_one_into(&files[i], &matcher, &cli, &printer, &mut out)? {
-                    matched.store(true, Ordering::Relaxed);
-                    *slots[i].lock().map_err(|e| e.to_string())? = out.as_slice().to_vec();
-                }
-            }
-            Ok(())
-        }));
-    }
-    for handle in handles {
-        handle.join().map_err(|_| "worker panicked".to_string())??;
-    }
-
-    if !printer.quiet {
-        let stdout = io::stdout();
-        let mut lock = stdout.lock();
-        for slot in slots.iter() {
-            let buf = slot.lock().map_err(|e| e.to_string())?;
-            if !buf.is_empty() {
-                lock.write_all(&buf).map_err(|e| e.to_string())?;
-            }
-        }
         lock.flush().map_err(|e| e.to_string())?;
     }
     Ok(matched.load(Ordering::Relaxed))

@@ -1,0 +1,21 @@
+---
+description: Goal, two-implementation plan, and benchmark rules for is-it-bloody
+alwaysApply: true
+---
+
+# is-it-bloody
+
+Read `docs/goal.md`, `docs/methodology.md`, and `docs/roadmap.md` before changing implementations or benchmarks.
+
+The question is whether Blood CLI tools are fast because of the Blood language, or because of strategy another language can also use.
+
+Each tool gets two real programs:
+
+- Close port: `<tool>-rs-port`. Follow Blood's source and strategy as closely as the other language allows.
+- Fast implementation: `<tool>-rs`. Same job and same stdout, then go as fast as that language reasonably can.
+
+Do not wrap `rg`, `jq`, `sort`, or the Blood binary.
+
+Parity against the lane rival comes before timing: exit code and SHA-256 of stdout.
+
+`bgrep-rs` is the fast `bgrep` implementation. `bgrep-rs-port` does not exist yet. Stay on `bgrep` until the roadmap says otherwise.

@@ -1,3 +1,5 @@
+//! Command-line flags for the subset of ripgrep used by the benchmark.
+
 use crate::walk::GlobFilter;
 
 pub const HELP: &str = "\

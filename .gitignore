@@ -3,6 +3,7 @@
 
 # Benchmark corpus and receipts generated on this machine
 /bench/corpus/
+/bench/compiler/
 /bench/out/
 *.log
 

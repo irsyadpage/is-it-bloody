@@ -1,3 +1,9 @@
+//! File reads for the search loop.
+//!
+//! Small files are read into a thread-local buffer. On Unix, walked files are
+//! opened with `openat` so the directory listing does not need a full path
+//! lookup for every name.
+
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read};

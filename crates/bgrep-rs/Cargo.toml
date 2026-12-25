@@ -1,0 +1,20 @@
+[package]
+name = "bgrep-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust reimplementation of Blood bgrep, used to separate language speed from search strategy"
+license = "MIT OR Unlicense"
+publish = false
+
+[[bin]]
+name = "bgrep-rs"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1.1"
+memchr = "2.7"
+memmap2 = "0.9"
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

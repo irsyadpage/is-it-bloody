@@ -1,0 +1,78 @@
+{
+  "suite": "bgrep",
+  "parity_against": "rg",
+  "workloads": [
+    {
+      "id": "corpus_log_regex_1t_pipe",
+      "summary": "Regex search of the 50 MB log, one thread",
+      "threads": "1t",
+      "pin_core": "2",
+      "verify_sort": false,
+      "args": ["-j1", "svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}", "corpus/log50m.txt"]
+    },
+    {
+      "id": "compiler_pub_fn_1t_pipe",
+      "summary": "Find pub fn in the compiler tree, one thread, with line numbers",
+      "threads": "1t",
+      "pin_core": "2",
+      "verify_sort": true,
+      "args": ["-j1", "-n", "pub fn", "compiler"]
+    },
+    {
+      "id": "corpus_tree_count_mt_nosort",
+      "summary": "Count NEEDLE_A across the 10,000-file tree",
+      "threads": "mt",
+      "pin_core": null,
+      "verify_sort": true,
+      "args": ["-c", "NEEDLE_A", "corpus/tree"]
+    },
+    {
+      "id": "corpus_tree_count_sorted_mt",
+      "summary": "Same count, path-sorted",
+      "threads": "mt",
+      "pin_core": null,
+      "verify_sort": false,
+      "args": ["-c", "--sort", "path", "NEEDLE_A", "corpus/tree"]
+    },
+    {
+      "id": "corpus_log_count_1t",
+      "summary": "Count ERROR in the 50 MB log, one thread",
+      "threads": "1t",
+      "pin_core": "2",
+      "verify_sort": false,
+      "args": ["-j1", "-c", "ERROR", "corpus/log50m.txt"]
+    },
+    {
+      "id": "corpus_log_count_mt",
+      "summary": "Count ERROR in the 50 MB log, multi-thread",
+      "threads": "mt",
+      "pin_core": null,
+      "verify_sort": false,
+      "args": ["-c", "ERROR", "corpus/log50m.txt"]
+    },
+    {
+      "id": "compiler_pub_fn_mt",
+      "summary": "Find pub fn in the compiler tree, multi-thread",
+      "threads": "mt",
+      "pin_core": null,
+      "verify_sort": true,
+      "args": ["-n", "pub fn", "compiler"]
+    },
+    {
+      "id": "compiler_lineage_mt",
+      "summary": "Find Lineage in the compiler tree, multi-thread",
+      "threads": "mt",
+      "pin_core": null,
+      "verify_sort": true,
+      "args": ["-n", "Lineage", "compiler"]
+    },
+    {
+      "id": "compiler_rare_mt",
+      "summary": "Find VM_MAX_BYTES in the compiler tree, multi-thread",
+      "threads": "mt",
+      "pin_core": null,
+      "verify_sort": true,
+      "args": ["-n", "VM_MAX_BYTES", "compiler"]
+    }
+  ]
+}

@@ -1,3 +1,8 @@
+//! Ripgrep-compatible stdout formatting.
+//!
+//! Output is collected in a buffer and flushed in large chunks so a
+//! multi-threaded walk does not take the stdout lock for every line.
+
 use std::io::{self, Write};
 
 const FLUSH_AT: usize = 256 * 1024;

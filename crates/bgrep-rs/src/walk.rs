@@ -1,3 +1,9 @@
+//! Directory walking and the path names printed in search output.
+//!
+//! `--sort path` lists each directory in file-name order, matching ripgrep.
+//! Unsorted walks may visit files in any order; the benchmark sorts those
+//! lines before comparing stdout.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

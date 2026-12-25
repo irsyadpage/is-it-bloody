@@ -1,3 +1,8 @@
+//! Search one file buffer and write matching lines or counts.
+//!
+//! Literal search reuses a thread-local finder. Regex search can skip lines
+//! that do not contain the prefilter extracted from the pattern.
+
 use std::cell::RefCell;
 
 use crate::cli::Mode;

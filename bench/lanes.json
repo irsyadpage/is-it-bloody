@@ -1,0 +1,86 @@
+{
+  "corpus": "cli-suite-corpus-v3",
+  "comparison_language": "rust",
+  "lanes": [
+    {
+      "tool": "bgrep",
+      "rival": "rg",
+      "close_port": "bgrep-rs-port",
+      "fast_implementation": "bgrep-rs",
+      "status": "fast_implementation_measured",
+      "workloads": "bench/bgrep/workloads.json"
+    },
+    {
+      "tool": "bfd",
+      "rival": "fd",
+      "close_port": "bfd-rs-port",
+      "fast_implementation": "bfd-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bjq",
+      "rival": "jq",
+      "close_port": "bjq-rs-port",
+      "fast_implementation": "bjq-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bawk",
+      "rival": "mawk",
+      "close_port": "bawk-rs-port",
+      "fast_implementation": "bawk-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bdiff",
+      "rival": "diff",
+      "close_port": "bdiff-rs-port",
+      "fast_implementation": "bdiff-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bwc",
+      "rival": "wc",
+      "close_port": "bwc-rs-port",
+      "fast_implementation": "bwc-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bsed",
+      "rival": "sed",
+      "close_port": "bsed-rs-port",
+      "fast_implementation": "bsed-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bsort",
+      "rival": "sort",
+      "close_port": "bsort-rs-port",
+      "fast_implementation": "bsort-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bdu",
+      "rival": "du",
+      "close_port": "bdu-rs-port",
+      "fast_implementation": "bdu-rs",
+      "status": "planned",
+      "workloads": null
+    },
+    {
+      "tool": "bhash",
+      "rival": "sha256sum",
+      "close_port": "bhash-rs-port",
+      "fast_implementation": "bhash-rs",
+      "status": "planned",
+      "workloads": null
+    }
+  ]
+}

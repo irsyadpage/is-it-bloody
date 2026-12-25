@@ -1,23 +1,6 @@
-[package]
-name = "bgrep-rs"
-version = "0.1.0"
-edition = "2021"
-description = "Clean-slate ripgrep-compatible search tool"
-license = "MIT OR Unlicense"
-publish = false
-
-[[bin]]
-name = "bgrep-rs"
-path = "src/main.rs"
-
-[dependencies]
-aho-corasick = "1.1"
-memchr = "2.7"
-memmap2 = "0.9"
-regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+[workspace]
+members = ["crates/bgrep-rs"]
+resolver = "2"
 
 [profile.release]
 lto = "thin"
