@@ -35,11 +35,23 @@ pub struct Teddy {
     lo2b: [u8; 32],
     hi2b: [u8; 32],
     first_mask: [u8; 256],
+    fold: bool,
 }
 
 impl Teddy {
     pub fn build(needles: &[Vec<u8>]) -> Option<Self> {
-        let live: Vec<Vec<u8>> = needles.iter().filter(|n| !n.is_empty()).cloned().collect();
+        Self::build_fold(needles, false)
+    }
+
+    pub fn build_fold(needles: &[Vec<u8>], fold: bool) -> Option<Self> {
+        let mut live: Vec<Vec<u8>> = needles.iter().filter(|n| !n.is_empty()).cloned().collect();
+        if fold {
+            for n in &mut live {
+                for b in n.iter_mut() {
+                    *b = b.to_ascii_lowercase();
+                }
+            }
+        }
         if live.len() < TEDDY_MIN || live.len() > TEDDY_MAX {
             return None;
         }
@@ -49,15 +61,20 @@ impl Teddy {
         }
         let fat = live.len() >= 9;
         let mut t = if fat {
-            build_fat(&live, min_len)
+            build_fat(&live, min_len, fold)
         } else {
-            build_slim(&live, min_len)
+            build_slim(&live, min_len, fold)
         };
         t.needles = live;
         t.min_len = min_len;
         t.fat = fat;
+        t.fold = fold;
         for n in &t.needles {
             t.first_mask[n[0] as usize] = 1;
+            if fold {
+                let twin = ascii_twin(n[0]);
+                t.first_mask[twin as usize] = 1;
+            }
         }
         Some(t)
     }
@@ -132,7 +149,8 @@ impl Teddy {
 
     fn verify(&self, data: &[u8], at: usize) -> Option<(usize, usize)> {
         for needle in &self.needles {
-            if at + needle.len() <= data.len() && data[at..at + needle.len()] == needle[..] {
+            if at + needle.len() <= data.len() && needle_eq(&data[at..at + needle.len()], needle, self.fold)
+            {
                 return Some((at, at + needle.len()));
             }
         }
@@ -289,16 +307,51 @@ fn empty_teddy() -> Teddy {
         lo2b: [0; 32],
         hi2b: [0; 32],
         first_mask: [0; 256],
+        fold: false,
     }
 }
 
-fn add_byte(lo: &mut [u8; 32], hi: &mut [u8; 32], b: u8, bit: u8) {
-    let l = (b & 0x0f) as usize;
-    let h = (b >> 4) as usize;
+fn ascii_twin(b: u8) -> u8 {
+    if b.is_ascii_lowercase() {
+        b.to_ascii_uppercase()
+    } else if b.is_ascii_uppercase() {
+        b.to_ascii_lowercase()
+    } else {
+        b
+    }
+}
+
+fn needle_eq(hay: &[u8], needle: &[u8], fold: bool) -> bool {
+    if hay.len() != needle.len() {
+        return false;
+    }
+    if !fold {
+        return hay == needle;
+    }
+    hay.iter()
+        .zip(needle.iter())
+        .all(|(&h, &n)| h == n || h.to_ascii_lowercase() == n)
+}
+
+fn add_byte_fold(lo: &mut [u8; 32], hi: &mut [u8; 32], b: u8, bit: u8, fold: bool) {
+    let raw = if fold { b.to_ascii_lowercase() } else { b };
+    let l = (raw & 0x0f) as usize;
+    let h = (raw >> 4) as usize;
     lo[l] |= bit;
     lo[l + 16] |= bit;
     hi[h] |= bit;
     hi[h + 16] |= bit;
+    if fold {
+        let twin = ascii_twin(raw);
+        if twin != raw {
+            let l = (twin & 0x0f) as usize;
+            let h = (twin >> 4) as usize;
+            lo[l] |= bit;
+            lo[l + 16] |= bit;
+            hi[h] |= bit;
+            hi[h + 16] |= bit;
+        }
+    }
 }
 
 fn col_weights(lo: &[u8; 32], hi: &[u8; 32]) -> [u64; 8] {
@@ -334,22 +387,22 @@ fn fat_bucket(needle: &[u8], idx: usize, count: usize, c0: usize, c1: usize) -> 
     ((x0 * 31) ^ (x1 * 17) ^ (x0 >> 3)) & 15
 }
 
-fn fat_add(t: &mut Teddy, col: usize, bank_a: bool, b: u8, bit: u8) {
+fn fat_add_fold(t: &mut Teddy, col: usize, bank_a: bool, b: u8, bit: u8, fold: bool) {
     match (col, bank_a) {
-        (0, true) => add_byte(&mut t.lo0a, &mut t.hi0a, b, bit),
-        (0, false) => add_byte(&mut t.lo0b, &mut t.hi0b, b, bit),
-        (1, true) => add_byte(&mut t.lo1a, &mut t.hi1a, b, bit),
-        (1, false) => add_byte(&mut t.lo1b, &mut t.hi1b, b, bit),
-        (2, true) => add_byte(&mut t.lo2a, &mut t.hi2a, b, bit),
-        _ => add_byte(&mut t.lo2b, &mut t.hi2b, b, bit),
+        (0, true) => add_byte_fold(&mut t.lo0a, &mut t.hi0a, b, bit, fold),
+        (0, false) => add_byte_fold(&mut t.lo0b, &mut t.hi0b, b, bit, fold),
+        (1, true) => add_byte_fold(&mut t.lo1a, &mut t.hi1a, b, bit, fold),
+        (1, false) => add_byte_fold(&mut t.lo1b, &mut t.hi1b, b, bit, fold),
+        (2, true) => add_byte_fold(&mut t.lo2a, &mut t.hi2a, b, bit, fold),
+        _ => add_byte_fold(&mut t.lo2b, &mut t.hi2b, b, bit, fold),
     }
 }
 
-fn build_slim(needles: &[Vec<u8>], min_len: usize) -> Teddy {
+fn build_slim(needles: &[Vec<u8>], min_len: usize, fold: bool) -> Teddy {
     let mut t = empty_teddy();
     if min_len == 1 {
         for (i, n) in needles.iter().enumerate() {
-            add_byte(&mut t.lo0a, &mut t.hi0a, n[0], 1 << (i & 7));
+            add_byte_fold(&mut t.lo0a, &mut t.hi0a, n[0], 1 << (i & 7), fold);
         }
         t.two_byte = false;
         t.c0 = 0;
@@ -370,8 +423,8 @@ fn build_slim(needles: &[Vec<u8>], min_len: usize) -> Teddy {
             let mut hi1 = [0u8; 32];
             for (i, n) in needles.iter().enumerate() {
                 let bit = 1u8 << (i & 7);
-                add_byte(&mut lo0, &mut hi0, n[c0], bit);
-                add_byte(&mut lo1, &mut hi1, n[c1], bit);
+                add_byte_fold(&mut lo0, &mut hi0, n[c0], bit, fold);
+                add_byte_fold(&mut lo1, &mut hi1, n[c1], bit, fold);
             }
             let w0 = col_weights(&lo0, &hi0);
             let w1 = col_weights(&lo1, &hi1);
@@ -405,7 +458,7 @@ fn build_slim(needles: &[Vec<u8>], min_len: usize) -> Teddy {
             let mut lo2 = [0u8; 32];
             let mut hi2 = [0u8; 32];
             for (i, n) in needles.iter().enumerate() {
-                add_byte(&mut lo2, &mut hi2, n[c2], 1 << (i & 7));
+                add_byte_fold(&mut lo2, &mut hi2, n[c2], 1 << (i & 7), fold);
             }
             let w2 = col_weights(&lo2, &hi2);
             let mut s3 = 0u64;
@@ -424,7 +477,7 @@ fn build_slim(needles: &[Vec<u8>], min_len: usize) -> Teddy {
     t
 }
 
-fn build_fat(needles: &[Vec<u8>], min_len: usize) -> Teddy {
+fn build_fat(needles: &[Vec<u8>], min_len: usize, fold: bool) -> Teddy {
     let mut t = empty_teddy();
     t.fat = true;
     let count = needles.len();
@@ -432,9 +485,9 @@ fn build_fat(needles: &[Vec<u8>], min_len: usize) -> Teddy {
         for (i, n) in needles.iter().enumerate() {
             let bk = i & 15;
             if bk < 8 {
-                add_byte(&mut t.lo0a, &mut t.hi0a, n[0], 1 << bk);
+                add_byte_fold(&mut t.lo0a, &mut t.hi0a, n[0], 1 << bk, fold);
             } else {
-                add_byte(&mut t.lo0b, &mut t.hi0b, n[0], 1 << (bk - 8));
+                add_byte_fold(&mut t.lo0b, &mut t.hi0b, n[0], 1 << (bk - 8), fold);
             }
         }
         t.two_byte = false;
@@ -455,8 +508,8 @@ fn build_fat(needles: &[Vec<u8>], min_len: usize) -> Teddy {
                 } else {
                     (false, 1u8 << (bk - 8))
                 };
-                fat_add(&mut cand, 0, bank_a, n[c0], bit);
-                fat_add(&mut cand, 1, bank_a, n[c1], bit);
+                fat_add_fold(&mut cand, 0, bank_a, n[c0], bit, fold);
+                fat_add_fold(&mut cand, 1, bank_a, n[c1], bit, fold);
             }
             let w0a = col_weights(&cand.lo0a, &cand.hi0a);
             let w0b = col_weights(&cand.lo0b, &cand.hi0b);
@@ -494,9 +547,9 @@ fn build_fat(needles: &[Vec<u8>], min_len: usize) -> Teddy {
             for (i, n) in needles.iter().enumerate() {
                 let bk = fat_bucket(n, i, count, bc0, bc1);
                 if bk < 8 {
-                    add_byte(&mut lo2a, &mut hi2a, n[c2], 1 << bk);
+                    add_byte_fold(&mut lo2a, &mut hi2a, n[c2], 1 << bk, fold);
                 } else {
-                    add_byte(&mut lo2b, &mut hi2b, n[c2], 1 << (bk - 8));
+                    add_byte_fold(&mut lo2b, &mut hi2b, n[c2], 1 << (bk - 8), fold);
                 }
             }
             let w2a = col_weights(&lo2a, &hi2a);
@@ -517,6 +570,272 @@ fn build_fat(needles: &[Vec<u8>], min_len: usize) -> Teddy {
         }
     }
     t
+}
+
+/// Blood `extract_teddy`: walk a pattern and collect a sound 2..=64 literal set.
+pub fn extract_teddy_literals(pattern: &str) -> Vec<Vec<u8>> {
+    extract_teddy_literals_fold(pattern, false)
+}
+
+pub fn extract_teddy_literals_fold(pattern: &str, fold: bool) -> Vec<Vec<u8>> {
+    let mut lits = vec![Vec::new()];
+    if !teddy_walk(pattern.as_bytes(), 0, pattern.len(), &mut lits) {
+        return Vec::new();
+    }
+    lits.retain(|l| !l.is_empty());
+    if fold {
+        let Some(expanded) = expand_fold_twins(&lits) else {
+            return Vec::new();
+        };
+        lits = expanded;
+    }
+    if lits.len() < 2 || lits.len() > 64 {
+        return Vec::new();
+    }
+    lits.sort();
+    lits.dedup();
+    if lits.len() < 2 {
+        Vec::new()
+    } else {
+        lits
+    }
+}
+
+/// Expand `s`/`S` to `ſ` and `k`/`K` to `K` the way Blood `build_sk_teddy` does.
+pub fn expand_fold_twins(needles: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    let mut total = 0usize;
+    for n in needles {
+        if n.is_empty() {
+            return None;
+        }
+        let sk = n.iter().filter(|&&b| matches!(b | 32, b's' | b'k')).count();
+        if sk > 6 {
+            return None;
+        }
+        total = total.saturating_add(1usize << sk);
+        if total > 64 {
+            return None;
+        }
+    }
+    let mut expanded = Vec::with_capacity(total);
+    for n in needles {
+        let positions: Vec<usize> = n
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(**b | 32, b's' | b'k'))
+            .map(|(i, _)| i)
+            .collect();
+        let masks = 1usize << positions.len();
+        for mask in 0..masks {
+            let mut out = Vec::with_capacity(n.len() + positions.len() * 2);
+            let mut bit = 0usize;
+            for (i, &b) in n.iter().enumerate() {
+                if positions.get(bit) == Some(&i) {
+                    if (mask & (1 << bit)) != 0 {
+                        if (b | 32) == b's' {
+                            out.extend_from_slice("ſ".as_bytes());
+                        } else {
+                            out.extend_from_slice("K".as_bytes());
+                        }
+                    } else {
+                        out.push(b.to_ascii_lowercase());
+                    }
+                    bit += 1;
+                } else {
+                    out.push(b);
+                }
+            }
+            expanded.push(out);
+        }
+    }
+    Some(expanded)
+}
+
+fn teddy_walk(bytes: &[u8], mut i: usize, end: usize, lits: &mut Vec<Vec<u8>>) -> bool {
+    while i < end {
+        let b = bytes[i];
+        if b == b'|' {
+            return false;
+        }
+        if b == b'(' {
+            if let Some((alts, next)) = split_alts(bytes, i) {
+                let mut next_lits = Vec::new();
+                for (lo, hi) in alts {
+                    for prefix in lits.iter() {
+                        let mut sub = vec![prefix.clone()];
+                        if !teddy_walk(bytes, lo, hi, &mut sub) {
+                            return false;
+                        }
+                        next_lits.extend(sub);
+                        if next_lits.len() > 64 {
+                            return false;
+                        }
+                    }
+                }
+                *lits = next_lits;
+                i = next;
+                continue;
+            }
+            return false;
+        }
+        if b == b'[' {
+            let Some((choices, next)) = class_choices(bytes, i) else {
+                return false;
+            };
+            if choices.len() < 2 || choices.len() > 6 {
+                return false;
+            }
+            let mut next_lits = Vec::new();
+            for prefix in lits.iter() {
+                for &ch in &choices {
+                    let mut t = prefix.clone();
+                    t.push(ch);
+                    next_lits.push(t);
+                }
+            }
+            if next_lits.len() > 64 {
+                return false;
+            }
+            *lits = next_lits;
+            i = next;
+            continue;
+        }
+        if matches!(b, b'*' | b'+' | b'?' | b'{' | b'^' | b'$' | b'.') {
+            return !lits.iter().all(|l| l.is_empty());
+        }
+        if b == b'\\' {
+            if i + 1 >= end {
+                return false;
+            }
+            let n = bytes[i + 1];
+            let lit = match n {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{'
+                | b'}' | b'^' | b'$' => n,
+                _ => return !lits.iter().all(|l| l.is_empty()),
+            };
+            for litv in lits.iter_mut() {
+                litv.push(lit);
+            }
+            i += 2;
+            continue;
+        }
+        if b >= 0x80 {
+            return false;
+        }
+        for litv in lits.iter_mut() {
+            litv.push(b);
+            if litv.len() > 32 {
+                return false;
+            }
+        }
+        i += 1;
+        if i < end && matches!(bytes[i], b'*' | b'?' | b'{') {
+            return true;
+        }
+        if i < end && bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn split_alts(bytes: &[u8], open: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut i = open + 1;
+    if bytes.get(i) == Some(&b'?') {
+        if bytes.get(i + 1) == Some(&b':') {
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+    let start = i;
+    let mut depth = 1i32;
+    let mut alts = Vec::new();
+    let mut arm = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    alts.push((arm, i));
+                    return Some((alts, i + 1));
+                }
+                i += 1;
+            }
+            b'|' if depth == 1 => {
+                alts.push((arm, i));
+                i += 1;
+                arm = i;
+            }
+            b'[' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b']' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn class_choices(bytes: &[u8], open: usize) -> Option<(Vec<u8>, usize)> {
+    if bytes.get(open) != Some(&b'[') {
+        return None;
+    }
+    let mut i = open + 1;
+    if bytes.get(i) == Some(&b'^') {
+        return None;
+    }
+    let mut out = Vec::new();
+    while i < bytes.len() && bytes[i] != b']' {
+        if bytes[i] == b'\\' || bytes[i] == b'[' {
+            return None;
+        }
+        if i + 1 < bytes.len()
+            && matches!(bytes[i], b'&' | b'-' | b'~')
+            && bytes[i + 1] == bytes[i]
+        {
+            return None;
+        }
+        if i + 2 < bytes.len() && bytes[i + 1] == b'-' && bytes[i + 2] != b']' {
+            let a = bytes[i];
+            let b = bytes[i + 2];
+            if a > b || b - a > 5 {
+                return None;
+            }
+            for c in a..=b {
+                out.push(c);
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+        if out.len() > 6 {
+            return None;
+        }
+    }
+    if bytes.get(i) == Some(&b']') && out.len() >= 2 {
+        Some((out, i + 1))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -556,6 +875,26 @@ mod tests {
         let t = Teddy::build(&needles).expect("fat teddy");
         let data = b"xx svc-00 yy svc-15 zz svc-07 svc-99 svc-01 tail svc-08";
         assert_eq!(collect_teddy(&t, data), collect_ac(&needles, data));
+    }
+
+    #[test]
+    fn teddy_extract_reads_literal_alternation() {
+        let lits = super::extract_teddy_literals("(foo|bar|baz)");
+        let got: Vec<String> = lits
+            .into_iter()
+            .map(|v| String::from_utf8(v).unwrap())
+            .collect();
+        assert_eq!(got, vec!["bar", "baz", "foo"]);
+    }
+
+    #[test]
+    fn teddy_fold_twins_find_long_s() {
+        let lits = super::extract_teddy_literals_fold("(status|street|stone|stand)", true);
+        assert!(lits.iter().any(|n| n.windows(2).any(|w| w == "ſ".as_bytes())));
+        let t = Teddy::build_fold(&lits, true).expect("fold teddy");
+        let data = "xx ſtatus yy".as_bytes();
+        assert!(t.find_at(data, 0).is_some());
+        assert!(t.find_at(b"xx STATUS yy", 0).is_some());
     }
 
     #[test]

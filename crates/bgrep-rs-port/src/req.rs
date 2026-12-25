@@ -326,6 +326,11 @@ fn collect_required(bytes: &[u8], start: usize, end: usize, out: &mut Vec<Vec<Ve
         if bytes[i] == b'[' {
             let Some((class, next)) = parse_class(bytes, i) else {
                 flush_alt_run(&run, out);
+                if let Some(next) = skip_class(bytes, i) {
+                    i = next;
+                    run = vec![Vec::new()];
+                    continue;
+                }
                 break;
             };
             let q = quant_at(bytes, next);
@@ -893,8 +898,62 @@ fn lazy(bytes: &[u8], i: usize) -> usize {
     }
 }
 
+/// Index after the matching `]` of a character class, including nested `[...]`.
+pub(crate) fn skip_class(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || bytes[start] != b'[' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut depth = 1i32;
+    if i < bytes.len() && bytes[i] == b'^' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+    }
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    if depth == 0 {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn class_has_set_ops(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i + 1 < end {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            return true;
+        }
+        if matches!(bytes[i], b'&' | b'-' | b'~') && bytes[i + 1] == bytes[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn parse_class(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     if start >= bytes.len() || bytes[start] != b'[' {
+        return None;
+    }
+    let end = skip_class(bytes, start)?;
+    if class_has_set_ops(bytes, start + 1, end.saturating_sub(1)) {
         return None;
     }
     let mut i = start + 1;

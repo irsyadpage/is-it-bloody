@@ -17,14 +17,18 @@ mod ignore;
 mod literal;
 mod matcher;
 mod output;
+mod posix;
 mod prog;
 mod regex_eng;
 mod req;
 mod rich;
 mod search;
 mod simd;
+mod sorted;
 mod teddy;
 mod types;
+mod ucd;
+mod ucd_tables;
 mod unicode;
 mod walk;
 #[cfg(windows)]
@@ -37,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cli::{Cli, Mode, SortMode};
+use cli::{Cli, Mode};
 use fileio::{open_at, open_path};
 use matcher::Matcher;
 use output::{OutBuf, Printer};
@@ -122,7 +126,7 @@ fn run() -> Result<ExitCode, String> {
     let _ = fileio::mmap_nul_limit(mmap == crate::cli::MmapMode::Always);
     let search_roots_are_dirs = paths.iter().any(|p| std::path::Path::new(p).is_dir());
     let fused = cli.threads > 1 && !cli.sort.is_path() && !cli.sort.is_time() && search_roots_are_dirs && !cli.needs_rich_search();
-    let sorted_fused = cli.threads > 1 && cli.sort == SortMode::Path && search_roots_are_dirs && !cli.needs_rich_search();
+    let sorted_fused = cli.threads > 1 && cli.sort.is_path() && search_roots_are_dirs && !cli.needs_rich_search();
     let seq_walk = cli.threads == 1 && search_roots_are_dirs;
     let files = if fused || sorted_fused || seq_walk {
         Vec::new()
@@ -156,14 +160,14 @@ fn run() -> Result<ExitCode, String> {
     let matched = if fused {
         search_fused(&paths, &matcher, &cli, &printer)?
     } else if sorted_fused {
-        search_sorted_walk(&paths, &matcher, &cli, &printer)?
+        search_sorted_dfs(&paths, &matcher, &cli, &printer)?
     } else if seq_walk {
         search_seq_walk(&paths, &matcher, &cli, &printer)?
     } else if files.len() == 1 {
         search_single(&files[0], &matcher, &cli, &printer)?
     } else if cli.threads == 1 {
         search_sequential(&files, &matcher, &cli, &printer)?
-    } else if cli.sort == SortMode::Path {
+    } else if cli.sort.is_path() {
         search_sorted_fused(&files, &matcher, &cli, &printer)?
     } else {
         search_parallel(&files, &matcher, &cli, &printer)?
@@ -331,13 +335,17 @@ fn search_seq_dir(
 ) -> Result<bool, String> {
     let mut matched = false;
     let dir_file = std::fs::File::open(dir).ok();
-    let entries = if cli.sort == SortMode::Path {
+    let entries = if cli.sort.is_path() {
         None
     } else {
         Some(walk::list_dir_raw(dir, cli)?)
     };
-    if cli.sort == SortMode::Path {
-        for entry in walk::list_dir_sorted_at(dir, cli, depth)? {
+    if cli.sort.is_path() {
+        let mut listed = walk::list_dir_sorted_at(dir, cli, depth)?;
+        if cli.sort.reverse() {
+            listed.reverse();
+        }
+        for entry in listed {
             let name_str = entry.name.to_string_lossy();
             let child_display = walk::child_display(display, &name_str);
             if entry.is_dir {
@@ -839,335 +847,19 @@ fn search_parallel(
     Ok(matched.load(Ordering::Relaxed))
 }
 
-struct ReorderSink {
-    slots: Mutex<Vec<Option<Vec<u8>>>>,
-    next_emit: AtomicUsize,
-    emit_gate: Mutex<()>,
-    buffered: AtomicUsize,
-}
 
-impl ReorderSink {
-    fn new() -> Self {
-        Self {
-            slots: Mutex::new(Vec::new()),
-            next_emit: AtomicUsize::new(0),
-            emit_gate: Mutex::new(()),
-            buffered: AtomicUsize::new(0),
-        }
-    }
-
-    fn live_bytes(&self) -> usize {
-        self.buffered.load(Ordering::Relaxed)
-    }
-
-    fn admit(&self, seq: usize) -> bool {
-        let live = self.live_bytes();
-        if live < walk::REORDER_SOFT_CAP {
-            return true;
-        }
-        let frontier = self.next_emit.load(Ordering::Relaxed);
-        if live < walk::REORDER_HARD_CAP {
-            return seq <= frontier + 8;
-        }
-        seq == frontier
-    }
-
-    fn alloc_seq(&self) -> usize {
-        let mut slots = self.slots.lock().unwrap();
-        let seq = slots.len();
-        slots.push(None);
-        seq
-    }
-
-    fn publish<W: Write>(&self, seq: usize, buf: Vec<u8>, quiet: bool, stdout: &Mutex<W>) {
-        {
-            let mut slots = self.slots.lock().unwrap();
-            self.buffered.fetch_add(buf.len(), Ordering::Relaxed);
-            slots[seq] = Some(buf);
-        }
-        // Collect and write under one gate so two workers cannot emit later
-        // sequence numbers before an earlier ready chunk reaches stdout.
-        let _gate = self.emit_gate.lock().unwrap();
-        let mut ready = Vec::new();
-        {
-            let mut slots = self.slots.lock().unwrap();
-            let mut emit = self.next_emit.load(Ordering::Relaxed);
-            while emit < slots.len() {
-                match slots[emit].take() {
-                    Some(chunk) => {
-                        self.buffered
-                            .fetch_sub(chunk.len(), Ordering::Relaxed);
-                        ready.push(chunk);
-                        emit += 1;
-                    }
-                    None => break,
-                }
-            }
-            self.next_emit.store(emit, Ordering::Relaxed);
-        }
-        if quiet || ready.iter().all(|chunk| chunk.is_empty()) {
-            return;
-        }
-        let mut lock = stdout.lock().unwrap();
-        for chunk in ready {
-            if !chunk.is_empty() {
-                let _ = lock.write_all(&chunk);
-            }
-        }
-    }
-}
-
-enum SortItem {
-    File(SearchPath),
-    Files(Vec<SearchPath>),
-    Dir {
-        path: std::path::PathBuf,
-        display: String,
-    },
-}
-
-fn batch_sorted_files(items: Vec<SortItem>, batch_n: usize) -> Vec<SortItem> {
-    let mut out = Vec::new();
-    let mut cur = Vec::new();
-    for item in items {
-        match item {
-            SortItem::File(file) => {
-                cur.push(file);
-                if cur.len() >= batch_n {
-                    out.push(SortItem::Files(std::mem::take(&mut cur)));
-                }
-            }
-            other => {
-                if !cur.is_empty() {
-                    out.push(SortItem::Files(std::mem::take(&mut cur)));
-                }
-                out.push(other);
-            }
-        }
-    }
-    if !cur.is_empty() {
-        out.push(SortItem::Files(cur));
-    }
-    out
-}
-
-fn list_sort_items(
-    dir: &std::path::Path,
-    display: &str,
-    cli: &Cli,
-) -> Result<Vec<SortItem>, String> {
-    let mut items = Vec::new();
-    for entry in walk::list_dir_sorted(dir, cli)? {
-        let name_str = entry.name.to_string_lossy();
-        let child_display = walk::child_display(display, &name_str);
-        let path = dir.join(&entry.name);
-        if entry.is_dir {
-            items.push(SortItem::Dir {
-                path,
-                display: child_display,
-            });
-        } else if entry.is_file && walk::file_allowed(&path, &child_display, cli) {
-            items.push(SortItem::File(SearchPath {
-                fs_path: path,
-                display: child_display,
-                walked: true,
-            }));
-        }
-    }
-    Ok(items)
-}
-
-fn expand_sort_frontier(items: Vec<SortItem>, cli: &Cli, target: usize) -> Result<Vec<SortItem>, String> {
-    let mut frontier = items;
-    while frontier.len() < target && frontier.iter().any(|item| matches!(item, SortItem::Dir { .. }))
-    {
-        let mut next = Vec::with_capacity(frontier.len() * 2);
-        for item in frontier {
-            match item {
-                SortItem::File(file) => next.push(SortItem::File(file)),
-                SortItem::Files(files) => next.push(SortItem::Files(files)),
-                SortItem::Dir { path, display } => {
-                    next.extend(list_sort_items(&path, &display, cli)?);
-                }
-            }
-        }
-        frontier = next;
-    }
-    Ok(frontier)
-}
-
-fn search_sorted_subtree(
-    dir: &std::path::Path,
-    display: &str,
-    matcher: &Matcher,
-    cli: &Cli,
-    printer: &Printer,
-    out: &mut OutBuf,
-) -> Result<bool, String> {
-    let mut matched = false;
-    let dir_file = std::fs::File::open(dir).ok();
-    for entry in walk::list_dir_sorted(dir, cli)? {
-        let name_str = entry.name.to_string_lossy();
-        let child_display = walk::child_display(display, &name_str);
-        if entry.is_dir {
-            if search_sorted_subtree(&dir.join(&entry.name), &child_display, matcher, cli, printer, out)?
-            {
-                matched = true;
-            }
-        } else if entry.is_file
-            && walk::file_allowed(std::path::Path::new(&entry.name), &child_display, cli)
-        {
-            let hit = if let Some(dir_file) = dir_file.as_ref() {
-                search_at_into(
-                    dir_file,
-                    dir,
-                    &entry.name,
-                    &child_display,
-                    matcher,
-                    cli,
-                    printer,
-                    out,
-                )?
-            } else {
-                let file = SearchPath {
-                    fs_path: dir.join(&entry.name),
-                    display: child_display,
-                    walked: true,
-                };
-                search_one_into(&file, matcher, cli, printer, out)?
-            };
-            if hit {
-                matched = true;
-            }
-        }
-    }
-    Ok(matched)
-}
-
-fn search_sorted_walk(
+fn search_sorted_dfs(
     paths: &[String],
     matcher: &Matcher,
     cli: &Cli,
     printer: &Printer,
 ) -> Result<bool, String> {
-    let n = cli.threads.max(1);
-    let mut frontier = Vec::new();
-    for raw in paths {
-        if raw == "-" {
-            frontier.push(SortItem::File(SearchPath {
-                fs_path: std::path::PathBuf::from("-"),
-                display: "<stdin>".to_string(),
-                walked: false,
-            }));
-            continue;
-        }
-        let path = std::path::Path::new(raw);
-        let meta = std::fs::metadata(path).map_err(|e| format!("{raw}: {e}"))?;
-        if meta.is_file() {
-            if walk::file_allowed(path, raw, cli) {
-                frontier.push(SortItem::File(SearchPath {
-                    fs_path: path.to_path_buf(),
-                    display: walk::display_path(raw),
-                    walked: false,
-                }));
-            }
-        } else if meta.is_dir() {
-            frontier.extend(list_sort_items(path, &walk::display_path(raw), cli)?);
-        } else {
-            return Err(format!("{raw}: not a file or directory"));
-        }
-    }
-    let frontier = expand_sort_frontier(frontier, cli, n.saturating_mul(8))?;
-    let frontier = batch_sorted_files(frontier, walk::walk_batch_files(cli, true));
-    if frontier.is_empty() {
-        return Ok(false);
-    }
-
-    let sink = ReorderSink::new();
-    for _ in 0..frontier.len() {
-        sink.alloc_seq();
-    }
-
-    let matched = AtomicBool::new(false);
-    let next = AtomicUsize::new(0);
-    let worker_err = Mutex::new(None::<String>);
-    let stdout = Mutex::new(io::BufWriter::with_capacity(64 * 1024, io::stdout()));
-    let workers = n.min(frontier.len());
-
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut out = OutBuf::new();
-                loop {
-                    if printer.quiet && matched.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let seq = next.load(Ordering::Relaxed);
-                    if seq >= frontier.len() {
-                        break;
-                    }
-                    if !sink.admit(seq) {
-                        std::thread::yield_now();
-                        continue;
-                    }
-                    if next
-                        .compare_exchange(seq, seq + 1, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    let _ = out.take();
-                    let result = match &frontier[seq] {
-                        SortItem::File(file) => search_one_into(file, matcher, cli, printer, &mut out),
-                        SortItem::Files(files) => {
-                            let mut hit = false;
-                            let mut err = None;
-                            for file in files {
-                                match search_one_into(file, matcher, cli, printer, &mut out) {
-                                    Ok(true) => hit = true,
-                                    Ok(false) => {}
-                                    Err(e) => {
-                                        err = Some(e);
-                                        break;
-                                    }
-                                }
-                            }
-                            match err {
-                                Some(e) => Err(e),
-                                None => Ok(hit),
-                            }
-                        }
-                        SortItem::Dir { path, display } => {
-                            search_sorted_subtree(path, display, matcher, cli, printer, &mut out)
-                        }
-                    };
-                    match result {
-                        Ok(hit) => {
-                            if hit {
-                                matched.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        Err(err) => {
-                            let mut slot = worker_err.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                        }
-                    }
-                    sink.publish(seq, out.take(), printer.quiet, &stdout);
-                }
-            });
-        }
-    });
-
-    if let Some(err) = worker_err.into_inner().unwrap() {
-        return Err(err);
-    }
-    if !printer.quiet {
-        let mut lock = stdout.lock().map_err(|e| e.to_string())?;
-        lock.flush().map_err(|e| e.to_string())?;
-    }
-    Ok(matched.load(Ordering::Relaxed))
+    let matcher_c = matcher.clone();
+    let cli_c = cli.clone();
+    let printer_c = printer.clone();
+    sorted::search_sorted_dfs(paths, matcher, cli, printer.quiet, move |file, out| {
+        search_one_into(file, &matcher_c, &cli_c, &printer_c, out)
+    })
 }
 
 fn search_sorted_fused(
@@ -1252,7 +944,7 @@ fn search_sorted_fused(
     Ok(matched.load(Ordering::Relaxed))
 }
 
-fn search_one_into(
+pub(crate) fn search_one_into(
     file: &SearchPath,
     matcher: &Matcher,
     cli: &Cli,

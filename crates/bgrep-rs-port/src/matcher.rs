@@ -13,7 +13,8 @@ use crate::literal::{make_lit_probe, LitScanProbe};
 use crate::prog::{needs_pcre, CompileOpts, Program, Span};
 use crate::regex_eng::ByteMatcher;
 use crate::req::{
-    any_has_nl, lead_literals, pick_alt_req_plan, required_literal_sets, try_build_suffix_check,
+    any_has_nl, lead_literals, pick_alt_req_plan, required_literal_sets, skip_class,
+    try_build_suffix_check,
     SuffixCheck,
 };
 use crate::unicode::{ascii_fold_risk, find_folded};
@@ -62,17 +63,25 @@ impl RegexEngine {
             EngineKind::Auto => needs_pcre(pattern),
             EngineKind::Default => false,
         };
-        if !pcre && !ignore_case && !cli.multiline && pattern.bytes().all(|b| b < 0x80) {
+        let dialect = crate::prog::Dialect::from_env();
+        if dialect == crate::prog::Dialect::Default
+            && !pcre
+            && !ignore_case
+            && !cli.multiline
+            && pattern.bytes().all(|b| b < 0x80)
+        {
             if let Ok(byte) = ByteMatcher::compile(pattern) {
                 return Ok(Self::Byte(byte));
             }
         }
+        let dialect = crate::prog::Dialect::from_env();
         let opts = CompileOpts {
             ignore_case,
             unicode: !cli.no_unicode,
             multiline: cli.multiline,
             dotall: cli.multiline && cli.multiline_dotall,
             pcre: pcre || needs_pcre(pattern),
+            dialect,
         };
         Program::compile(pattern, &opts)
             .map(Self::Prog)
@@ -194,15 +203,29 @@ impl Matcher {
         }
         if !cli.word && (!cli.fixed || cli.line_regexp) {
             let engine = RegexEngine::compile(&pattern, cli, ignore_case)?;
-            let compiled = compile_regex_hints(&cli.pattern);
-            let (anchored, anchored_skip) = build_anchored(&cli.pattern, &compiled.hints, ignore_case, cli);
+            let posix = crate::prog::Dialect::from_env() != crate::prog::Dialect::Default;
+            let compiled = if posix {
+                // Default-dialect hint walkers misread BRE `\{m,n\}` and ERE bounds.
+                CompiledHints::empty()
+            } else {
+                compile_regex_hints(&cli.pattern, ignore_case)
+            };
+            let (anchored, anchored_skip) = if posix {
+                (None, 0)
+            } else {
+                build_anchored(&cli.pattern, &compiled.hints, ignore_case, cli)
+            };
             let program = engine.program().cloned();
             return Ok(Self {
                 inner: MatcherInner::Regex(engine),
                 prefilters: compiled.hints,
                 hint_plan: compiled.hint_plan,
                 alt_req_plan: compiled.alt_req_plan,
-                suffix_check: compiled.suffix_check,
+                suffix_check: if ignore_case || posix {
+                    None
+                } else {
+                    compiled.suffix_check
+                },
                 suffix_skip: compiled.suffix_skip,
                 invert: cli.invert,
                 max_count: cli.max_count,
@@ -290,7 +313,7 @@ impl Matcher {
     }
 
     pub fn find_prefilter(&self, data: &[u8], pos: usize) -> Option<usize> {
-        find_hint(data, pos, &self.prefilters, self.hint_plan.as_ref())
+        find_hint(data, pos, &self.prefilters, self.hint_plan.as_ref(), self.fold)
     }
 
     pub fn find_alt_req(&self, data: &[u8], pos: usize) -> Option<usize> {
@@ -448,6 +471,18 @@ struct CompiledHints {
     suffix_skip: usize,
 }
 
+impl CompiledHints {
+    fn empty() -> Self {
+        Self {
+            hints: Vec::new(),
+            hint_plan: None,
+            alt_req_plan: None,
+            suffix_check: None,
+            suffix_skip: 0,
+        }
+    }
+}
+
 fn build_anchored(
     pattern: &str,
     hints: &[Vec<u8>],
@@ -485,10 +520,16 @@ fn build_anchored(
     }
 }
 
-fn compile_regex_hints(pattern: &str) -> CompiledHints {
+fn compile_regex_hints(pattern: &str, fold: bool) -> CompiledHints {
     let mut hints = lead_literals(pattern);
     if hints.is_empty() {
         hints = regex_prefilters(pattern);
+    }
+    if hints.len() < 2 {
+        let teddy = crate::teddy::extract_teddy_literals_fold(pattern, fold);
+        if teddy.len() >= 2 {
+            hints = teddy;
+        }
     }
     let sets = required_literal_sets(pattern);
     if hints.is_empty() {
@@ -511,12 +552,23 @@ fn compile_regex_hints(pattern: &str) -> CompiledHints {
             hints = req;
         }
     }
+    if fold && !hints.is_empty() {
+        if let Some(expanded) = crate::teddy::expand_fold_twins(&hints) {
+            hints = expanded;
+            hints.sort();
+            hints.dedup();
+        } else if hints.iter().any(|h| crate::unicode::ascii_fold_risk(h)) {
+            hints.clear();
+        }
+    }
     let hint_plan = if hints.len() >= 2 && hints.len() <= 256 && !any_has_nl(&hints) {
-        Some(AltPlan::build(hints.clone()))
+        Some(AltPlan::build_fold(hints.clone(), fold))
     } else {
         None
     };
-    let alt_req_plan = if !hints.is_empty() {
+    let alt_req_plan = if fold {
+        None
+    } else if !hints.is_empty() {
         pick_alt_req_plan(&sets, &hints)
     } else {
         None
@@ -542,7 +594,13 @@ fn compile_regex_hints(pattern: &str) -> CompiledHints {
     }
 }
 
-fn find_hint(data: &[u8], pos: usize, hints: &[Vec<u8>], plan: Option<&AltPlan>) -> Option<usize> {
+fn find_hint(
+    data: &[u8],
+    pos: usize,
+    hints: &[Vec<u8>],
+    plan: Option<&AltPlan>,
+    fold: bool,
+) -> Option<usize> {
     if pos >= data.len() || hints.is_empty() {
         return None;
     }
@@ -550,6 +608,9 @@ fn find_hint(data: &[u8], pos: usize, hints: &[Vec<u8>], plan: Option<&AltPlan>)
         let needle = &hints[0];
         if needle.is_empty() {
             return None;
+        }
+        if fold {
+            return crate::unicode::find_folded(data, needle, pos);
         }
         let probe = make_lit_probe(needle);
         let at = crate::literal::find_lit(data, pos, needle, probe);
@@ -565,8 +626,12 @@ fn find_hint(data: &[u8], pos: usize, hints: &[Vec<u8>], plan: Option<&AltPlan>)
         if pref.is_empty() {
             continue;
         }
-        let probe = make_lit_probe(pref);
-        let at = crate::literal::find_lit(data, pos, pref, probe);
+        let at = if fold {
+            crate::unicode::find_folded(data, pref, pos).unwrap_or(data.len())
+        } else {
+            let probe = make_lit_probe(pref);
+            crate::literal::find_lit(data, pos, pref, probe)
+        };
         if at < data.len() {
             best = Some(best.map(|b: usize| b.min(at)).unwrap_or(at));
         }
@@ -590,6 +655,12 @@ fn regex_prefilters(pattern: &str) -> Vec<Vec<u8>> {
             consider(&mut best, set);
             i = if next > i { next } else { i + 1 };
             continue;
+        }
+        if bytes[i] == b'[' {
+            if let Some(next) = skip_class(bytes, i) {
+                i = next;
+                continue;
+            }
         }
         if bytes[i] == b'\\' {
             i += if i + 1 < bytes.len() { 2 } else { 1 };
@@ -654,6 +725,9 @@ fn required_set_at(bytes: &[u8], start: usize) -> Option<(Vec<Vec<u8>>, usize)> 
                 break;
             }
             let Some((class, next)) = small_class(bytes, i) else {
+                if let Some(next) = skip_class(bytes, i) {
+                    i = next;
+                }
                 break;
             };
             let Some(expanded) = expand_class(&set, &class) else {
@@ -858,6 +932,20 @@ fn small_class(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     if start >= bytes.len() || bytes[start] != b'[' {
         return None;
     }
+    let end = skip_class(bytes, start)?;
+    let mut probe = start + 1;
+    while probe + 1 < end.saturating_sub(1) {
+        if bytes[probe] == b'\\' {
+            probe += 2;
+            continue;
+        }
+        if bytes[probe] == b'['
+            || (matches!(bytes[probe], b'&' | b'-' | b'~') && bytes[probe + 1] == bytes[probe])
+        {
+            return None;
+        }
+        probe += 1;
+    }
     let mut i = start + 1;
     if i < bytes.len() && bytes[i] == b'^' {
         return None;
@@ -956,6 +1044,55 @@ mod tests {
     }
 
     #[test]
+    fn nested_class_cli_matches_consonant() {
+        let cli = crate::cli::Cli {
+            pattern: r"[a-z&&[^aeiou]]".to_string(),
+            ..crate::cli::Cli::default()
+        };
+        let m = crate::matcher::Matcher::new(&cli).expect("compile nested class");
+        assert!(m.is_match(b"b"), "hints={:?}", m.hints());
+        assert!(
+            m.hints().iter().all(|h| h != b"a-z&&"),
+            "class text must not become a required literal: {:?}",
+            m.hints()
+        );
+        assert!(!m.is_match(b"a"));
+        let parsed = crate::cli::Cli::parse(["-c", "--", "[a-z&&[^aeiou]]", "cls.txt"]).unwrap();
+        assert_eq!(parsed.pattern, "[a-z&&[^aeiou]]");
+        let m2 = crate::matcher::Matcher::new(&parsed).unwrap();
+        assert!(m2.is_match(b"b"), "parsed pattern {:?}", parsed.pattern);
+        let mut out = crate::output::OutBuf::new();
+        let stats = crate::search::search_buf(
+            b"b\na\n1\n",
+            &m2,
+            crate::cli::Mode::Count,
+            false,
+            false,
+            "cls.txt",
+            &mut out,
+        );
+        assert_eq!(stats.count, 1, "count path dropped the nested-class match");
+    }
+
+    #[test]
+    fn posix_bre_bounds_compile_and_match() {
+        let p = crate::prog::Program::compile(
+            r"a\{2\}",
+            &crate::prog::CompileOpts {
+                ignore_case: false,
+                unicode: true,
+                multiline: false,
+                dotall: false,
+                pcre: false,
+                dialect: crate::prog::Dialect::PosixBre,
+            },
+        )
+        .expect("compile BRE bounds");
+        assert!(p.is_match(b"aaa"));
+        assert!(!p.is_match(b"a"));
+    }
+
+    #[test]
     fn benchmark_regex_expands_svc_group() {
         let got = as_strings(regex_prefilters(
             r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}",
@@ -1014,6 +1151,20 @@ mod tests {
         let m = crate::matcher::Matcher::new(&cli).unwrap();
         assert!(m.is_match("ſ".as_bytes()));
         assert!(m.is_match(b"S"));
+    }
+
+    #[test]
+    fn case_insensitive_regex_finds_long_s() {
+        let cli = crate::cli::Cli {
+            pattern: "(status|street|stone|stand)".into(),
+            ignore_case: true,
+            ..crate::cli::Cli::default()
+        };
+        let m = crate::matcher::Matcher::new(&cli).unwrap();
+        assert!(m.is_match("ſtatus".as_bytes()));
+        assert!(m.is_match(b"STATUS"));
+        let teddy = crate::teddy::extract_teddy_literals_fold(&cli.pattern, true);
+        assert!(teddy.iter().any(|n| n.windows(2).any(|w| w == "ſ".as_bytes())));
     }
 
     #[test]

@@ -1,17 +1,14 @@
 //! Unicode properties and simple case folds used by the ported regex engine.
 //!
-//! `-i` folds include the special cases `ſ` (U+017F) → `s`/`S` and `K` (U+212A) → `k`/`K`.
+//! Property, script, and fold answers come from Blood's pinned Unicode 16.0.0
+//! tables. `-i` folds include `ſ` (U+017F) with `s`/`S` and `K` (U+212A) with `k`/`K`.
 
 pub fn simple_fold(c: char) -> char {
-    match c {
-        '\u{017F}' => 's',
-        '\u{212A}' => 'k',
-        _ => c.to_lowercase().next().unwrap_or(c),
-    }
+    crate::ucd::simple_fold_char(c)
 }
 
 pub fn fold_eq(a: char, b: char) -> bool {
-    simple_fold(a) == simple_fold(b)
+    crate::ucd::fold_eq(a, b)
 }
 
 pub fn fold_bytes_eq(hay: &[u8], needle: &[u8]) -> bool {
@@ -38,7 +35,7 @@ pub fn ascii_fold_risk(needle: &[u8]) -> bool {
 
 pub fn is_word_char(c: char, unicode: bool) -> bool {
     if unicode {
-        c.is_alphanumeric() || c == '_'
+        crate::ucd::is_word(c as u32)
     } else {
         c.is_ascii_alphanumeric() || c == '_'
     }
@@ -74,44 +71,7 @@ fn utf8_width(b: u8) -> Option<usize> {
 }
 
 pub fn property(name: &str, c: char) -> bool {
-    let n = name.trim();
-    match n {
-        "L" | "Letter" => c.is_alphabetic(),
-        "Lu" | "Uppercase_Letter" => c.is_uppercase(),
-        "Ll" | "Lowercase_Letter" => c.is_lowercase(),
-        "Lt" | "Titlecase_Letter" => c.is_uppercase() && c.is_lowercase(),
-        "Lm" | "Modifier_Letter" => false,
-        "Lo" | "Other_Letter" => c.is_alphabetic() && !c.is_uppercase() && !c.is_lowercase(),
-        "M" | "Mark" => false,
-        "N" | "Number" => c.is_numeric(),
-        "Nd" | "Decimal_Number" | "Digit" => c.is_ascii_digit() || c.is_numeric() && !c.is_alphabetic(),
-        "P" | "Punctuation" | "Punct" => c.is_ascii_punctuation() || (!c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()),
-        "S" | "Symbol" => false,
-        "Z" | "Separator" => c.is_whitespace() && c != '\n' && c != '\r' && c != '\t',
-        "C" | "Other" => c.is_control(),
-        "White_Space" | "WSpace" | "Space" => c.is_whitespace(),
-        "Alphabetic" | "Alpha" => c.is_alphabetic(),
-        "Alnum" => c.is_alphanumeric(),
-        "ASCII" | "Ascii" => c.is_ascii(),
-        "Any" => true,
-        "Greek" => ('\u{0370}'..='\u{03FF}').contains(&c) || ('\u{1F00}'..='\u{1FFF}').contains(&c),
-        "Latin" => c.is_ascii_alphabetic()
-            || ('\u{00C0}'..='\u{024F}').contains(&c)
-            || ('\u{1E00}'..='\u{1EFF}').contains(&c),
-        "Cyrillic" => ('\u{0400}'..='\u{04FF}').contains(&c),
-        "Han" => ('\u{4E00}'..='\u{9FFF}').contains(&c),
-        "Hiragana" => ('\u{3040}'..='\u{309F}').contains(&c),
-        "Katakana" => ('\u{30A0}'..='\u{30FF}').contains(&c),
-        "Arabic" => ('\u{0600}'..='\u{06FF}').contains(&c),
-        "Hebrew" => ('\u{0590}'..='\u{05FF}').contains(&c),
-        _ => {
-            if let Some(rest) = n.strip_prefix("Is") {
-                property(rest, c)
-            } else {
-                false
-            }
-        }
-    }
+    crate::ucd::property(name, c)
 }
 
 pub fn find_folded(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {

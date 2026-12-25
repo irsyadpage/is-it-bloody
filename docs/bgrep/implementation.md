@@ -28,13 +28,14 @@ The close port follows Blood `bgrep`'s strategy for the benchmarked job:
 - Unix directory walks with directory file descriptors and `getdents64`
 - optional Blood `TFRGBGC2` fragment cache, off by default
 - parallel directory walks, with `.ignore` / `.gitignore`, `.git/info/exclude`, and global gitignore checks
-- path-ordered output for `--sort path`
+- path-ordered output for `--sort path` using Blood's DFS key heap
 - the Blood `cli.blood` flag surface, with default piped stdout still matching ripgrep
 - matching with the port's own DFA, Pike, and PCRE engines
+- Unicode 16 properties and scripts from Blood's `pkg/regex/ucd` tables
 
 A serial explicit huge file is memory-mapped when Blood's mmap policy says Always. A multi-thread count of the same file keeps parallel `pread`. That is why the one-thread log rows now sit near 50 MiB resident, while the multi-thread `ERROR` count stays near 4.5 MiB.
 
-Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. The regex engines cover the Blood surface used by the published workloads and extra flags; they are not a copy of every Blood Pike, PCRE, UCD, or Teddy table. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
+Where the languages differ, the port uses the Rust primitive for the same job. It is not a line-by-line translation of Blood source. Nested class set operators, POSIX BRE/ERE, Teddy `-i` fold twins, and bounded possessive repeats are implemented. Default `bgrep` still uses the default dialect. The crate notes are in `crates/bgrep-rs-port/PORT.md`.
 
 ## Fast implementation: `bgrep-rs`
 
@@ -51,4 +52,4 @@ Those choices overlap with Blood in places and differ in others. The fast implem
 
 ## Shared limits
 
-Neither program is a complete ripgrep clone. Ignore-file handling is incomplete: `--no-ignore` is accepted, but `.gitignore` rules are not applied yet. The benchmark workloads used here do not depend on ignore files.
+Neither program is a complete ripgrep clone. The close port applies `.ignore`, `.gitignore`, `.git/info/exclude`, and global gitignore rules during the walk. The benchmark workloads used here do not depend on ignore files.

@@ -94,9 +94,10 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
 - Suffix check: Blood `try_build_suffix_check` fixed-offset range test when
   there is a single leading hint and a plain suffix body.
 - Walk: `-j 1` searches while walking. Multi-thread unsorted walks run in
-  parallel and batch 64 files (2 under `-z`). `--sort path` batches 16
-  files and drains a sequence reorder sink with Blood's 192 KiB soft /
-  384 KiB hard caps. A large flat directory can stripe files of 16 MiB or
+  parallel and batch 64 files (2 under `-z`). `--sort path` uses Blood's
+  DFS key heap (`ROOT_DFS_HI`, `work_item_key` min-heap, admission
+  control, 16-file batches, 192 KiB soft / 384 KiB hard caps, and
+  progressive `1K/8K/64K` flush). A large flat directory can stripe files of 16 MiB or
   more into 8 MiB line-aligned ranges. `--sort` / `--sortr` accept `path`,
   `modified`, `accessed`, `created`, and `none`. `-L` follows symlinks.
   `-u` / `-uu` / `-uuu` stack like Blood. `--max-filesize` and
@@ -157,12 +158,36 @@ not a line-by-line translation, and it is not the fast `bgrep-rs` crate.
   cache. This port likewise does not skip files from a trigram cache unless
   `--cache` is set. Ignore handling stays in place.
 
+- Unicode 16.0.0: Blood `pkg/regex/ucd` tables (general categories,
+  170 scripts and Script_Extensions, binary properties, Age, simple
+  folds, `\w` / `\d` / `\s`) decode at runtime and answer `\p{...}`.
+- Pike ordered search keeps leftmost-first spans and numbered/named
+  captures. PCRE lookaround, numeric and `\k<>` backreferences, lazy
+  repeats, and unbounded possessive repeats run on the ported engines.
+- Teddy extract walks groups, small classes, and literal alternations
+  into a 2..=64 needle set when leading hints are thin.
+- POSIX bracket classes `[:alnum:]` … `[:xdigit:]` and Blood escapes
+  `\a \f \v \0 \xHH \x{H..} \uHHHH \u{H..} \UHHHHHHHH` compile.
+- Nested `[...]` and left-associative class set operators `&&`, `--`,
+  and `~~` follow Blood `parse/classes.blood` on the default/Pike engine.
+  Under `-P`, PCRE2 class semantics apply: `&&` and `~~` are literals,
+  and `[a--b]` is a reversed range. Hint extractors skip a class they
+  cannot expand, so class text is never treated as a required literal.
+- POSIX BRE and ERE are implemented in the ported regex engine, matching
+  Blood `parse/posix.blood`. Default `bgrep` never selects those dialects.
+  A pattern reaches them by setting `BGREP_REGEX_DIALECT=bre` or
+  `BGREP_REGEX_DIALECT=ere`, or by compiling with
+  `CompileOpts.dialect`. POSIX searches skip default-dialect hints so
+  BRE `\{m,n\}` bounds still match.
+- Teddy extract and scan, when `-i` is on, expand and match fold twins
+  `s`/`ſ` and `k`/`K`. Hint scans under `-i` are case-folded so a
+  candidate line is never dropped.
+- Bounded possessive repeats `a{m,n}+` take the maximum available copies
+  and do not backtrack into the repeated body.
+
 ## Still unfinished
 
-- The ported regex engines cover the Blood surface used by the published
-  workloads and the extra flags above. They are not a line-by-line
-  translation of every `pkg/regex` Pike/PCRE table, UCD script, or Teddy
-  extract edge.
-- Blood's sorted walker is a DFS heap with admission control. This port
-  keeps a sequence reorder sink with the same 16-file batches and
-  soft/hard caps; it does not rebuild Blood's DFS key heap.
+None. Remaining platform limits already documented above are the Windows
+`-z` `ToolRequired` path for bzip2/xz/lz4/compress walked archives, and
+macOS never mapping files.
+

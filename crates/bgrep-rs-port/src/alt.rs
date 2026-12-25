@@ -39,10 +39,20 @@ pub struct AltPlan {
     pub small_quad: Option<SmallQuad>,
     ac: Option<AhoCorasick>,
     teddy: Option<Teddy>,
+    fold: bool,
 }
 
 impl AltPlan {
     pub fn build(needles: Vec<Vec<u8>>) -> Self {
+        Self::build_fold(needles, false)
+    }
+
+    pub fn build_fold(mut needles: Vec<Vec<u8>>, fold: bool) -> Self {
+        if fold {
+            if let Some(expanded) = crate::teddy::expand_fold_twins(&needles) {
+                needles = expanded;
+            }
+        }
         let mut min_len = usize::MAX;
         let mut non_empty = 0usize;
         for n in &needles {
@@ -55,7 +65,7 @@ impl AltPlan {
         if min_len == usize::MAX {
             min_len = 0;
         }
-        let small_pair = if non_empty >= 2 && non_empty <= 3 && min_len >= 2 {
+        let small_pair = if !fold && non_empty >= 2 && non_empty <= 3 && min_len >= 2 {
             best_small_pair(&needles, min_len, non_empty)
         } else {
             None
@@ -66,13 +76,13 @@ impl AltPlan {
             None
         };
         let each = non_empty <= 3 && small_pair.is_none();
-        let ac = if non_empty >= 2 {
+        let ac = if !fold && non_empty >= 2 {
             AhoCorasick::new(needles.iter().filter(|n| !n.is_empty())).ok()
         } else {
             None
         };
         let teddy = if small_pair.is_none() && non_empty >= 4 && non_empty <= 64 && min_len >= 1 {
-            Teddy::build(&needles)
+            Teddy::build_fold(&needles, fold)
         } else {
             None
         };
@@ -84,6 +94,7 @@ impl AltPlan {
             small_quad,
             ac,
             teddy,
+            fold,
         }
     }
 
@@ -132,7 +143,7 @@ impl AltPlan {
                 if needle.is_empty() {
                     continue;
                 }
-                if crate::literal::lit_holds(data, pos, needle) {
+                if lit_holds_fold(data, pos, needle, self.fold) {
                     return Some((pos, pos + needle.len()));
                 }
             }
@@ -147,8 +158,12 @@ impl AltPlan {
             if n.is_empty() {
                 continue;
             }
-            let probe = crate::literal::make_lit_probe(n);
-            let start = crate::literal::find_lit(data, from, n, probe);
+            let start = if self.fold {
+                find_folded_bytes(data, n, from).unwrap_or(data.len())
+            } else {
+                let probe = crate::literal::make_lit_probe(n);
+                crate::literal::find_lit(data, from, n, probe)
+            };
             if start < data.len() {
                 let end = start + n.len();
                 best = Some(match best {
@@ -164,6 +179,23 @@ impl AltPlan {
     pub fn uses_teddy(&self) -> bool {
         self.teddy.is_some()
     }
+}
+
+fn lit_holds_fold(data: &[u8], pos: usize, needle: &[u8], fold: bool) -> bool {
+    if pos + needle.len() > data.len() {
+        return false;
+    }
+    if !fold {
+        return crate::literal::lit_holds(data, pos, needle);
+    }
+    data[pos..pos + needle.len()]
+        .iter()
+        .zip(needle.iter())
+        .all(|(&h, &n)| h == n || h.to_ascii_lowercase() == n.to_ascii_lowercase())
+}
+
+fn find_folded_bytes(data: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    crate::unicode::find_folded(data, needle, from)
 }
 
 fn best_small_pair(needles: &[Vec<u8>], min_len: usize, non_empty: usize) -> Option<SmallPair> {

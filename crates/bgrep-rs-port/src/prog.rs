@@ -19,10 +19,43 @@ pub enum ClassAtom {
     Any { dotall: bool },
 }
 
+/// Nested `[...]` and left-associative `&&` / `--` / `~~` for the default engine.
+#[derive(Clone, Debug)]
+pub enum ClassExpr {
+    Union { atoms: Vec<ClassAtom>, negated: bool },
+    Not(Box<ClassExpr>),
+    Or(Box<ClassExpr>, Box<ClassExpr>),
+    And(Box<ClassExpr>, Box<ClassExpr>),
+    Diff(Box<ClassExpr>, Box<ClassExpr>),
+    SymDiff(Box<ClassExpr>, Box<ClassExpr>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dialect {
+    Default,
+    PosixBre,
+    PosixEre,
+}
+
+impl Dialect {
+    pub fn from_env() -> Self {
+        match std::env::var("BGREP_REGEX_DIALECT") {
+            Ok(v) if v.eq_ignore_ascii_case("bre") || v.eq_ignore_ascii_case("posix-bre") => {
+                Self::PosixBre
+            }
+            Ok(v) if v.eq_ignore_ascii_case("ere") || v.eq_ignore_ascii_case("posix-ere") => {
+                Self::PosixEre
+            }
+            _ => Self::Default,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Ast {
     Empty,
     Class { atoms: Vec<ClassAtom>, negated: bool },
+    ClassExpr(ClassExpr),
     Concat(Vec<Ast>),
     Alt(Vec<Ast>),
     Repeat {
@@ -58,6 +91,7 @@ pub enum Quant {
 #[derive(Clone)]
 enum Op {
     Char { atoms: Vec<ClassAtom>, negated: bool, next: u32 },
+    ClassExpr { expr: ClassExpr, next: u32 },
     Split { a: u32, b: u32 },
     Jmp { next: u32 },
     Save { slot: u32, next: u32 },
@@ -66,6 +100,7 @@ enum Op {
     WordBound { neg: bool, unicode: bool, next: u32 },
     Look { prog: Vec<Op>, start: u32, behind: bool, positive: bool, next: u32 },
     Backref { slot: u32, next: u32 },
+    Possessive { body: u32, max: Option<u32>, next: u32 },
     Match,
 }
 
@@ -95,6 +130,7 @@ pub struct CompileOpts {
     pub multiline: bool,
     pub dotall: bool,
     pub pcre: bool,
+    pub dialect: Dialect,
 }
 
 impl Program {
@@ -111,19 +147,32 @@ impl Program {
             dotall: opts.dotall,
             verbose: false,
         };
-        let ast = p.parse_alt()?;
-        if p.i != p.bytes.len() {
-            return Err("trailing pattern bytes".into());
-        }
-        let needs_pike = ast_needs_pike(&ast);
+        let (ast, captures, names) = match opts.dialect {
+            Dialect::Default => {
+                let ast = p.parse_alt()?;
+                if p.i != p.bytes.len() {
+                    return Err("trailing pattern bytes".into());
+                }
+                (ast, p.cap, p.names)
+            }
+            Dialect::PosixBre => {
+                let (ast, cap) = crate::posix::parse(pattern, true, opts)?;
+                (ast, cap, Vec::new())
+            }
+            Dialect::PosixEre => {
+                let (ast, cap) = crate::posix::parse(pattern, false, opts)?;
+                (ast, cap, Vec::new())
+            }
+        };
+        let needs_pike = ast_needs_pike(&ast) || opts.dialect != Dialect::Default;
         let mut ops = Vec::new();
         let match_id = add_op(&mut ops, Op::Match)?;
         let start = compile_ast(&ast, match_id, &mut ops)?;
         Ok(Self {
             ops,
             start,
-            captures: p.cap,
-            names: p.names,
+            captures,
+            names,
             needs_pike,
             ignore_case: opts.ignore_case,
             unicode: opts.unicode,
@@ -166,7 +215,9 @@ impl Program {
     }
 
     fn has_look_or_backref(&self) -> bool {
-        self.ops.iter().any(|op| matches!(op, Op::Look { .. } | Op::Backref { .. }))
+        self.ops
+            .iter()
+            .any(|op| matches!(op, Op::Look { .. } | Op::Backref { .. } | Op::Possessive { .. }))
     }
 }
 
@@ -207,6 +258,7 @@ fn ast_needs_pike(ast: &Ast) -> bool {
                 ClassAtom::Scalar(_) | ClassAtom::Prop { .. } | ClassAtom::Any { .. }
             )
         }),
+        Ast::ClassExpr(expr) => class_expr_needs_pike(expr),
         Ast::Concat(v) | Ast::Alt(v) => v.iter().any(ast_needs_pike),
         Ast::Repeat { inner, greedy, possessive, .. } => {
             !*greedy || *possessive || ast_needs_pike(inner)
@@ -603,59 +655,177 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_class(&mut self) -> Result<Ast, String> {
+        let expr = self.parse_class_depth(0)?;
+        Ok(match expr {
+            ClassExpr::Union { atoms, negated } => Ast::Class { atoms, negated },
+            ClassExpr::Not(inner) => match *inner {
+                ClassExpr::Union { atoms, negated: false } => Ast::Class {
+                    atoms,
+                    negated: true,
+                },
+                other => Ast::ClassExpr(ClassExpr::Not(Box::new(other))),
+            },
+            other => Ast::ClassExpr(other),
+        })
+    }
+
+    fn parse_class_depth(&mut self, depth: u32) -> Result<ClassExpr, String> {
+        if depth >= 32 {
+            return Err("character classes nest too deep".into());
+        }
         let mut negated = false;
         if self.peek() == Some(b'^') {
             negated = true;
             self.i += 1;
         }
-        let mut atoms = Vec::new();
-        if self.peek() == Some(b']') {
-            atoms.push(ClassAtom::Byte(b']'));
+        let mut acc: Option<ClassExpr> = None;
+        let mut op = ClassSetOp::None;
+        let mut cur_atoms: Vec<ClassAtom> = Vec::new();
+        let mut cur_extra: Vec<ClassExpr> = Vec::new();
+        let mut first_item = true;
+        // Default dialect reads a leading `-` run as literals (`[--a]`); PCRE2
+        // makes `[--a]` the range `-`..`a`.
+        while !self.pcre && self.peek() == Some(b'-') {
             self.i += 1;
+            cur_atoms.push(ClassAtom::Byte(b'-'));
+            first_item = false;
         }
-        while let Some(b) = self.peek() {
-            if b == b']' {
+        if self.peek() == Some(b']') && first_item {
+            cur_atoms.push(ClassAtom::Byte(b']'));
+            self.i += 1;
+            first_item = false;
+        }
+        loop {
+            let Some(b) = self.peek() else {
+                return Err("unclosed class".into());
+            };
+            if b == b']' && !first_item {
                 self.i += 1;
-                if atoms.is_empty() {
-                    return Err("empty class".into());
-                }
-                return Ok(Ast::Class { atoms, negated });
+                break;
             }
-            if b == b'[' && self.bytes.get(self.i + 1) == Some(&b':') {
+            if !self.pcre
+                && matches!(b, b'&' | b'-' | b'~')
+                && self.bytes.get(self.i + 1) == Some(&b)
+            {
+                let cur_expr = operand_expr(std::mem::take(&mut cur_atoms), std::mem::take(&mut cur_extra));
+                acc = Some(apply_set_op(op, acc, cur_expr));
+                op = match b {
+                    b'&' => ClassSetOp::And,
+                    b'-' => ClassSetOp::Diff,
+                    _ => ClassSetOp::SymDiff,
+                };
                 self.i += 2;
-                let start = self.i;
-                while self.i + 1 < self.bytes.len()
-                    && !(self.bytes[self.i] == b':' && self.bytes[self.i + 1] == b']')
-                {
-                    self.i += 1;
-                }
-                let name = std::str::from_utf8(&self.bytes[start..self.i]).unwrap_or("");
-                self.i = (self.i + 2).min(self.bytes.len());
-                atoms.push(posix_atom(name, self.unicode));
+                first_item = false;
                 continue;
             }
-            let start_atom = self.parse_class_atom()?;
-            if self.peek() == Some(b'-') && self.bytes.get(self.i + 1) != Some(&b']') {
-                self.i += 1;
-                let end_atom = self.parse_class_atom()?;
-                match (start_atom, end_atom) {
-                    (ClassAtom::Byte(a), ClassAtom::Byte(b)) if a <= b => {
-                        atoms.push(ClassAtom::Range(a, b));
-                    }
-                    (ClassAtom::Scalar(a), ClassAtom::Scalar(b)) if a <= b => {
-                        for c in (a as u32)..=(b as u32) {
-                            if let Some(ch) = char::from_u32(c) {
-                                atoms.push(ClassAtom::Scalar(ch));
-                            }
+            let item = self.parse_class_item(depth)?;
+            first_item = false;
+            if let ClassItem::Atom(start_atom) = &item {
+                if self.peek() == Some(b'-') && self.i + 1 < self.bytes.len() {
+                    let after = self.bytes[self.i + 1];
+                    if after != b']' && (self.pcre || after != b'-') {
+                        self.i += 1;
+                        if self.peek() == Some(b']') {
+                            push_operand(&mut cur_atoms, &mut cur_extra, item);
+                            cur_atoms.push(ClassAtom::Byte(b'-'));
+                            continue;
                         }
+                        let end_item = self.parse_class_item(depth)?;
+                        match (start_atom, end_item) {
+                            (ClassAtom::Byte(a), ClassItem::Atom(ClassAtom::Byte(b))) => {
+                                let (lo, hi) = ordered_range(*a, b, self.pcre)?;
+                                cur_atoms.push(ClassAtom::Range(lo, hi));
+                            }
+                            (ClassAtom::Scalar(a), ClassItem::Atom(ClassAtom::Scalar(b))) => {
+                                let (lo, hi) = if *a <= b {
+                                    (*a, b)
+                                } else if self.pcre {
+                                    (b, *a)
+                                } else {
+                                    return Err("invalid class range".into());
+                                };
+                                for c in (lo as u32)..=(hi as u32) {
+                                    if let Some(ch) = char::from_u32(c) {
+                                        cur_atoms.push(ClassAtom::Scalar(ch));
+                                    }
+                                }
+                            }
+                            (ClassAtom::Byte(a), ClassItem::Atom(ClassAtom::Scalar(b)))
+                                if (*a as u32) <= (b as u32) || self.pcre =>
+                            {
+                                if !self.pcre && (*a as u32) > (b as u32) {
+                                    return Err("invalid class range".into());
+                                }
+                                let lo = (*a as u32).min(b as u32);
+                                let hi = (*a as u32).max(b as u32);
+                                for c in lo..=hi {
+                                    if let Some(ch) = char::from_u32(c) {
+                                        if ch.is_ascii() {
+                                            cur_atoms.push(ClassAtom::Byte(ch as u8));
+                                        } else {
+                                            cur_atoms.push(ClassAtom::Scalar(ch));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => return Err("invalid class range".into()),
+                        }
+                        continue;
                     }
-                    (a, _) => atoms.push(a),
                 }
-            } else {
-                atoms.push(start_atom);
             }
+            push_operand(&mut cur_atoms, &mut cur_extra, item);
         }
-        Err("unclosed class".into())
+        if cur_atoms.is_empty() && cur_extra.is_empty() && acc.is_none() {
+            return Err("empty class".into());
+        }
+        let cur_expr = operand_expr(cur_atoms, cur_extra);
+        let mut result = apply_set_op(op, acc, cur_expr);
+        if negated {
+            result = ClassExpr::Not(Box::new(result));
+        }
+        Ok(result)
+    }
+
+    fn parse_class_item(&mut self, depth: u32) -> Result<ClassItem, String> {
+        if self.peek() == Some(b'[') {
+            if self.bytes.get(self.i + 1) == Some(&b':') {
+                return Ok(ClassItem::Atom(self.parse_posix_in_class()?));
+            }
+            if self.pcre {
+                self.i += 1;
+                return Ok(ClassItem::Atom(ClassAtom::Byte(b'[')));
+            }
+            self.i += 1;
+            let nested = self.parse_class_depth(depth + 1)?;
+            return Ok(ClassItem::Expr(nested));
+        }
+        Ok(ClassItem::Atom(self.parse_class_atom()?))
+    }
+
+    fn parse_posix_in_class(&mut self) -> Result<ClassAtom, String> {
+        self.i += 2;
+        let mut posix_neg = false;
+        if self.peek() == Some(b'^') {
+            posix_neg = true;
+            self.i += 1;
+        }
+        let start = self.i;
+        while self.i + 1 < self.bytes.len()
+            && !(self.bytes[self.i] == b':' && self.bytes[self.i + 1] == b']')
+        {
+            self.i += 1;
+        }
+        let name = std::str::from_utf8(&self.bytes[start..self.i]).unwrap_or("");
+        self.i = (self.i + 2).min(self.bytes.len());
+        if posix_neg {
+            Ok(ClassAtom::Prop {
+                name: format!("notposix:{name}"),
+                negated: false,
+            })
+        } else {
+            Ok(posix_atom(name, self.unicode && self.pcre))
+        }
     }
 
     fn parse_class_atom(&mut self) -> Result<ClassAtom, String> {
@@ -697,8 +867,33 @@ impl<'a> Parser<'a> {
                 Ok(Ast::End { abs: true })
             }
             Some(b) if b.is_ascii_digit() && b != b'0' && self.pcre => {
+                let mut n = (b - b'0') as u32;
                 self.i += 1;
-                Ok(Ast::Backref((b - b'0') as u32))
+                while let Some(d) = self.peek() {
+                    if !d.is_ascii_digit() {
+                        break;
+                    }
+                    n = n.saturating_mul(10).saturating_add((d - b'0') as u32);
+                    self.i += 1;
+                }
+                Ok(Ast::Backref(n))
+            }
+            Some(b'k') | Some(b'g') if self.pcre => {
+                self.i += 1;
+                let end = match self.bump() {
+                    Some(b'<') => b'>',
+                    Some(b'\'') => b'\'',
+                    Some(b'{') => b'}',
+                    _ => return Err("bad named backref".into()),
+                };
+                let name = self.parse_name(end)?;
+                let slot = self
+                    .names
+                    .iter()
+                    .find(|(n, _)| n == &name)
+                    .map(|(_, id)| *id)
+                    .ok_or_else(|| format!("unknown capture {name}"))?;
+                Ok(Ast::Backref(slot))
             }
             _ => {
                 let atom = self.parse_escape_atom()?;
@@ -761,6 +956,14 @@ impl<'a> Parser<'a> {
             Some(b'n') => Ok(ClassAtom::Byte(b'\n')),
             Some(b'r') => Ok(ClassAtom::Byte(b'\r')),
             Some(b't') => Ok(ClassAtom::Byte(b'\t')),
+            Some(b'a') => Ok(ClassAtom::Byte(0x07)),
+            Some(b'f') => Ok(ClassAtom::Byte(0x0c)),
+            Some(b'v') => Ok(ClassAtom::Byte(0x0b)),
+            Some(b'0') => Ok(ClassAtom::Byte(0)),
+            Some(b'u') | Some(b'U') => {
+                let kind = self.bytes[self.i - 1];
+                self.parse_unicode_escape(kind)
+            }
             Some(b'x') => {
                 if self.peek() == Some(b'{') {
                     self.i += 1;
@@ -781,15 +984,132 @@ impl<'a> Parser<'a> {
                     Ok(ClassAtom::Byte((hex_val(a).ok_or("bad hex")? << 4) | hex_val(b).ok_or("bad hex")?))
                 }
             }
-            Some(b) if b.is_ascii_digit() && b != b'0' && self.pcre => {
-                Ok(ClassAtom::Prop {
-                    name: format!("backref:{}", b - b'0'),
-                    negated: false,
-                })
-            }
-            Some(b) => Ok(ClassAtom::Byte(b)),
+            Some(b) if !b.is_ascii_alphanumeric() => Ok(ClassAtom::Byte(b)),
+            Some(_) => Err("unknown escape".into()),
             None => Err("bad escape".into()),
         }
+    }
+
+    fn parse_unicode_escape(&mut self, kind: u8) -> Result<ClassAtom, String> {
+        if self.peek() == Some(b'{') {
+            self.i += 1;
+            let mut n = 0u32;
+            let mut digits = 0;
+            while let Some(b) = self.peek() {
+                if b == b'}' {
+                    self.i += 1;
+                    break;
+                }
+                n = n * 16 + hex_val(b).ok_or("bad unicode escape")? as u32;
+                digits += 1;
+                self.i += 1;
+            }
+            if digits == 0 {
+                return Err("bad unicode escape".into());
+            }
+            let c = char::from_u32(n).ok_or("bad unicode escape")?;
+            return Ok(ClassAtom::Scalar(c));
+        }
+        let width = if kind == b'u' { 4 } else { 8 };
+        let mut n = 0u32;
+        for _ in 0..width {
+            let b = self.bump().ok_or("bad unicode escape")?;
+            n = n * 16 + hex_val(b).ok_or("bad unicode escape")? as u32;
+        }
+        let c = char::from_u32(n).ok_or("bad unicode escape")?;
+        Ok(ClassAtom::Scalar(c))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClassSetOp {
+    None,
+    And,
+    Diff,
+    SymDiff,
+}
+
+enum ClassItem {
+    Atom(ClassAtom),
+    Expr(ClassExpr),
+}
+
+fn union_expr(atoms: Vec<ClassAtom>) -> ClassExpr {
+    ClassExpr::Union {
+        atoms,
+        negated: false,
+    }
+}
+
+fn operand_expr(atoms: Vec<ClassAtom>, extra: Vec<ClassExpr>) -> ClassExpr {
+    if extra.is_empty() {
+        return union_expr(atoms);
+    }
+    let mut parts = extra;
+    if !atoms.is_empty() {
+        parts.insert(0, union_expr(atoms));
+    }
+    if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        // Nested classes union with sibling atoms: fold left as successive unions
+        // represented by wrapping into a dummy And-free chain via SymDiff identity.
+        // Use nested Union nodes stored as Or via Diff complement? Keep a Union
+        // of flattened atoms when every extra is a Union; otherwise evaluate at
+        // match time with a left-associated chain of "either".
+        let mut acc = parts.remove(0);
+        for p in parts {
+            acc = ClassExpr::Or(Box::new(acc), Box::new(p));
+        }
+        acc
+    }
+}
+
+fn push_operand(atoms: &mut Vec<ClassAtom>, extra: &mut Vec<ClassExpr>, item: ClassItem) {
+    match item {
+        ClassItem::Atom(a) => atoms.push(a),
+        ClassItem::Expr(ClassExpr::Union { atoms: nested, negated: false }) => {
+            atoms.extend(nested);
+        }
+        ClassItem::Expr(e) => extra.push(e),
+    }
+}
+
+fn apply_set_op(op: ClassSetOp, acc: Option<ClassExpr>, cur: ClassExpr) -> ClassExpr {
+    let Some(left) = acc else {
+        return cur;
+    };
+    match op {
+        ClassSetOp::None => cur,
+        ClassSetOp::And => ClassExpr::And(Box::new(left), Box::new(cur)),
+        ClassSetOp::Diff => ClassExpr::Diff(Box::new(left), Box::new(cur)),
+        ClassSetOp::SymDiff => ClassExpr::SymDiff(Box::new(left), Box::new(cur)),
+    }
+}
+
+fn ordered_range(a: u8, b: u8, pcre: bool) -> Result<(u8, u8), String> {
+    if a <= b {
+        Ok((a, b))
+    } else if pcre {
+        Ok((b, a))
+    } else {
+        Err("invalid class range".into())
+    }
+}
+
+fn class_expr_needs_pike(expr: &ClassExpr) -> bool {
+    match expr {
+        ClassExpr::Union { atoms, .. } => atoms.iter().any(|a| {
+            matches!(
+                a,
+                ClassAtom::Scalar(_) | ClassAtom::Prop { .. } | ClassAtom::Any { .. }
+            )
+        }),
+        ClassExpr::Not(inner) => class_expr_needs_pike(inner),
+        ClassExpr::Or(a, b)
+        | ClassExpr::And(a, b)
+        | ClassExpr::Diff(a, b)
+        | ClassExpr::SymDiff(a, b) => class_expr_needs_pike(a) || class_expr_needs_pike(b),
     }
 }
 
@@ -798,26 +1118,56 @@ fn posix_atom(name: &str, unicode: bool) -> ClassAtom {
         "digit" => ClassAtom::Digit { unicode },
         "word" => ClassAtom::Word { unicode },
         "space" => ClassAtom::Space { unicode },
-        "alpha" => ClassAtom::Prop {
-            name: "Alphabetic".into(),
+        "alpha" if unicode => ClassAtom::Prop {
+            name: "L".into(),
             negated: false,
         },
-        "alnum" => ClassAtom::Prop {
+        "alnum" if unicode => ClassAtom::Prop {
             name: "Alnum".into(),
             negated: false,
         },
-        "upper" => ClassAtom::Prop {
+        "upper" if unicode => ClassAtom::Prop {
             name: "Lu".into(),
             negated: false,
         },
-        "lower" => ClassAtom::Prop {
+        "lower" if unicode => ClassAtom::Prop {
             name: "Ll".into(),
+            negated: false,
+        },
+        "alpha" | "alnum" | "ascii" | "blank" | "cntrl" | "graph" | "print" | "punct"
+        | "upper" | "lower" | "xdigit" => ClassAtom::Prop {
+            name: format!("posix:{name}"),
             negated: false,
         },
         other => ClassAtom::Prop {
             name: other.to_string(),
             negated: false,
         },
+    }
+}
+
+fn posix_byte(name: &str, b: u8) -> bool {
+    let is_d = b.is_ascii_digit();
+    let is_u = b.is_ascii_uppercase();
+    let is_l = b.is_ascii_lowercase();
+    let is_a = is_u || is_l;
+    let is_g = (0x21..=0x7e).contains(&b);
+    match name {
+        "alnum" => is_a || is_d,
+        "alpha" => is_a,
+        "ascii" => b < 128,
+        "blank" => b == 9 || b == 32,
+        "cntrl" => b < 32 || b == 127,
+        "digit" => is_d,
+        "graph" => is_g,
+        "lower" => is_l,
+        "print" => (0x20..=0x7e).contains(&b),
+        "punct" => is_g && !is_a && !is_d,
+        "space" => matches!(b, 9..=13 | 32),
+        "upper" => is_u,
+        "word" => is_a || is_d || b == b'_',
+        "xdigit" => is_d || (b'A'..=b'F').contains(&b) || (b'a'..=b'f').contains(&b),
+        _ => false,
     }
 }
 
@@ -847,6 +1197,13 @@ fn compile_ast(ast: &Ast, next: u32, ops: &mut Vec<Op>) -> Result<u32, String> {
             Op::Char {
                 atoms: atoms.clone(),
                 negated: *negated,
+                next,
+            },
+        ),
+        Ast::ClassExpr(expr) => add_op(
+            ops,
+            Op::ClassExpr {
+                expr: expr.clone(),
                 next,
             },
         ),
@@ -908,7 +1265,13 @@ fn compile_ast(ast: &Ast, next: u32, ops: &mut Vec<Op>) -> Result<u32, String> {
             max,
             greedy,
             possessive,
-        } => compile_repeat(inner, *min, *max, *greedy, *possessive, next, ops),
+        } => {
+            if *possessive {
+                compile_possessive(inner, *min, *max, next, ops)
+            } else {
+                compile_repeat(inner, *min, *max, *greedy, false, next, ops)
+            }
+        }
         Ast::Look {
             inner,
             behind,
@@ -929,6 +1292,49 @@ fn compile_ast(ast: &Ast, next: u32, ops: &mut Vec<Op>) -> Result<u32, String> {
             )
         }
     }
+}
+
+fn compile_possessive(
+    inner: &Ast,
+    min: u32,
+    max: Option<u32>,
+    next: u32,
+    ops: &mut Vec<Op>,
+) -> Result<u32, String> {
+    let mut tail = next;
+    match max {
+        None => {
+            let done = add_op(ops, Op::Match)?;
+            let body = compile_ast(inner, done, ops)?;
+            tail = add_op(
+                ops,
+                Op::Possessive {
+                    body,
+                    max: None,
+                    next: tail,
+                },
+            )?;
+        }
+        Some(max) => {
+            let extra = max.saturating_sub(min);
+            if extra > 0 {
+                let done = add_op(ops, Op::Match)?;
+                let body = compile_ast(inner, done, ops)?;
+                tail = add_op(
+                    ops,
+                    Op::Possessive {
+                        body,
+                        max: Some(extra),
+                        next: tail,
+                    },
+                )?;
+            }
+        }
+    }
+    for _ in 0..min {
+        tail = compile_ast(inner, tail, ops)?;
+    }
+    Ok(tail)
 }
 
 fn compile_repeat(
@@ -1003,6 +1409,47 @@ fn class_matches(atoms: &[ClassAtom], negated: bool, hay: &[u8], at: usize, prog
     Some(if uses_scalar { width } else { 1.min(width) })
 }
 
+fn class_expr_matches(expr: &ClassExpr, hay: &[u8], at: usize, prog: &Program) -> Option<usize> {
+    if at >= hay.len() {
+        return None;
+    }
+    let (ch, width) = if let Some((c, w)) = decode_scalar(hay, at) {
+        (c, w)
+    } else {
+        (hay[at] as char, 1)
+    };
+    if !class_expr_hit(expr, hay, at, ch, prog) {
+        return None;
+    }
+    let uses_scalar = class_expr_needs_pike(expr);
+    Some(if uses_scalar { width } else { 1.min(width) })
+}
+
+fn class_expr_hit(expr: &ClassExpr, hay: &[u8], at: usize, ch: char, prog: &Program) -> bool {
+    match expr {
+        ClassExpr::Union { atoms, negated } => {
+            let mut hit = atoms.iter().any(|a| atom_matches(a, hay, at, ch, prog));
+            if *negated {
+                hit = !hit;
+            }
+            hit
+        }
+        ClassExpr::Not(inner) => !class_expr_hit(inner, hay, at, ch, prog),
+        ClassExpr::Or(a, b) => {
+            class_expr_hit(a, hay, at, ch, prog) || class_expr_hit(b, hay, at, ch, prog)
+        }
+        ClassExpr::And(a, b) => {
+            class_expr_hit(a, hay, at, ch, prog) && class_expr_hit(b, hay, at, ch, prog)
+        }
+        ClassExpr::Diff(a, b) => {
+            class_expr_hit(a, hay, at, ch, prog) && !class_expr_hit(b, hay, at, ch, prog)
+        }
+        ClassExpr::SymDiff(a, b) => {
+            class_expr_hit(a, hay, at, ch, prog) != class_expr_hit(b, hay, at, ch, prog)
+        }
+    }
+}
+
 fn atom_matches(atom: &ClassAtom, hay: &[u8], at: usize, ch: char, prog: &Program) -> bool {
     match atom {
         ClassAtom::Byte(b) => {
@@ -1044,10 +1491,22 @@ fn atom_matches(atom: &ClassAtom, hay: &[u8], at: usize, ch: char, prog: &Progra
                 return !is_word_char(ch, prog.unicode);
             }
             if name == "notspace" {
-                return !ch.is_whitespace();
+                return if prog.unicode {
+                    !crate::ucd::is_space(ch as u32)
+                } else {
+                    !matches!(hay.get(at), Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+                };
             }
             if name == "wordboundary-as-class" {
                 return false;
+            }
+            if let Some(rest) = name.strip_prefix("posix:") {
+                let b = hay.get(at).copied().unwrap_or(0);
+                return posix_byte(rest, b);
+            }
+            if let Some(rest) = name.strip_prefix("notposix:") {
+                let b = hay.get(at).copied().unwrap_or(0);
+                return !posix_byte(rest, b);
             }
             let hit = property(name, ch);
             if *negated {
@@ -1058,7 +1517,7 @@ fn atom_matches(atom: &ClassAtom, hay: &[u8], at: usize, ch: char, prog: &Progra
         }
         ClassAtom::Digit { unicode } => {
             if *unicode {
-                ch.is_ascii_digit() || ch.is_numeric()
+                crate::ucd::is_digit(ch as u32)
             } else {
                 hay.get(at).map(|b| b.is_ascii_digit()).unwrap_or(false)
             }
@@ -1066,7 +1525,7 @@ fn atom_matches(atom: &ClassAtom, hay: &[u8], at: usize, ch: char, prog: &Progra
         ClassAtom::Word { unicode } => is_word_char(ch, *unicode),
         ClassAtom::Space { unicode } => {
             if *unicode {
-                ch.is_whitespace()
+                crate::ucd::is_space(ch as u32)
             } else {
                 matches!(hay.get(at), Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
             }
@@ -1109,12 +1568,19 @@ fn pike_at(prog: &Program, hay: &[u8], start: usize, nslots: usize) -> Option<Sp
                         caps[1] = Some(pos);
                     }
                     best = Some(span_from(&caps, start, pos));
+                    // Leftmost-first: a match cuts lower-priority threads.
+                    break;
                 }
                 Op::Char { atoms, negated, next } => {
                     if let Some(w) = class_matches(atoms, *negated, hay, pos, prog) {
                         let mut caps = caps;
                         let _ = w;
                         add_thread(prog, hay, pos + class_width(atoms, *negated, hay, pos, prog), *next, &caps, &mut nlist, &mut seen);
+                    }
+                }
+                Op::ClassExpr { expr, next } => {
+                    if let Some(w) = class_expr_matches(expr, hay, pos, prog) {
+                        add_thread(prog, hay, pos + w, *next, &caps, &mut nlist, &mut seen);
                     }
                 }
                 _ => {}
@@ -1129,22 +1595,6 @@ fn pike_at(prog: &Program, hay: &[u8], start: usize, nslots: usize) -> Option<Sp
         let w = decode_scalar(hay, pos).map(|(_, w)| w).unwrap_or(1);
         pos += w.max(1);
         std::mem::swap(&mut clist, &mut nlist);
-        if !prog.ops.is_empty() && best.is_none() {
-            add_thread(prog, hay, pos, prog.start, &{
-                let mut s = vec![None; nslots.max(2)];
-                s[0] = Some(pos);
-                s
-            }, &mut clist, &mut {
-                let mut seen = vec![false; prog.ops.len()];
-                seen
-            });
-        } else if best.is_none() {
-            add_thread(prog, hay, pos, prog.start, &{
-                let mut s = vec![None; nslots.max(2)];
-                s[0] = Some(pos);
-                s
-            }, &mut clist, &mut vec![false; prog.ops.len()]);
-        }
         if clist.is_empty() && best.is_some() {
             break;
         }
@@ -1228,16 +1678,40 @@ fn add_thread(
         }
         Op::Backref { slot, next } => {
             if let Some((s, e)) = capture_range(caps, *slot) {
-                let needle = &hay[s..e];
+                let needle = &hay[s..e.min(hay.len())];
                 if hay.get(pos..pos + needle.len()) == Some(needle) {
-                    // Backref consumes in the Char-like step; treat as epsilon then skip in a dedicated path.
-                    let _ = next;
+                    add_thread(prog, hay, pos + needle.len(), *next, caps, list, seen);
+                    return;
                 }
             }
-            list.push((pc, caps.to_vec()));
+            let _ = next;
         }
-        Op::Char { .. } | Op::Match => list.push((pc, caps.to_vec())),
+        Op::Possessive { body, max, next } => {
+            let mut pos_now = pos;
+            let mut taken = 0u32;
+            loop {
+                if max.map(|m| taken >= m).unwrap_or(false) {
+                    break;
+                }
+                // Advance greedily without recording a backtrack point.
+                if let Some(w) = possessive_step(prog, hay, pos_now, *body) {
+                    if w == pos_now {
+                        break;
+                    }
+                    pos_now = w;
+                    taken += 1;
+                } else {
+                    break;
+                }
+            }
+            add_thread(prog, hay, pos_now, *next, caps, list, seen);
+        }
+        Op::Char { .. } | Op::ClassExpr { .. } | Op::Match => list.push((pc, caps.to_vec())),
     }
+}
+
+fn possessive_step(prog: &Program, hay: &[u8], pos: usize, body: u32) -> Option<usize> {
+    pcre_run_ops(prog, &prog.ops, body, hay, pos, hay.len())
 }
 
 fn capture_range(caps: &[Option<usize>], slot: u32) -> Option<(usize, usize)> {
@@ -1269,7 +1743,7 @@ fn look_matches(prog: &Program, sub: &[Op], start: u32, hay: &[u8], pos: usize, 
                 return false;
             }
             i -= 1;
-            if pos - i > 64 {
+            if pos - i > 256 {
                 return false;
             }
         }
@@ -1302,12 +1776,7 @@ fn span_from(caps: &[Option<usize>], start: usize, end: usize) -> Span {
 fn pcre_find(prog: &Program, hay: &[u8], from: usize) -> Option<Span> {
     let mut at = from;
     loop {
-        if let Some(end) = pcre_run(prog, hay, at) {
-            let mut caps = vec![None; (prog.captures * 2) as usize];
-            if caps.len() >= 2 {
-                caps[0] = Some(at);
-                caps[1] = Some(end);
-            }
+        if let Some((end, caps)) = pcre_run_caps(prog, hay, at) {
             return Some(span_from(&caps, at, end));
         }
         if at >= hay.len() {
@@ -1319,6 +1788,28 @@ fn pcre_find(prog: &Program, hay: &[u8], from: usize) -> Option<Span> {
 
 fn pcre_run(prog: &Program, hay: &[u8], start: usize) -> Option<usize> {
     pcre_run_ops(prog, &prog.ops, prog.start, hay, start, hay.len())
+}
+
+fn pcre_run_caps(prog: &Program, hay: &[u8], start: usize) -> Option<(usize, Vec<Option<usize>>)> {
+    let mut steps = 0u32;
+    let mut caps = vec![None; (prog.captures * 2).max(2) as usize];
+    if caps.len() >= 2 {
+        caps[0] = Some(start);
+    }
+    let end = pcre_exec(
+        prog,
+        &prog.ops,
+        prog.start,
+        hay,
+        start,
+        hay.len(),
+        &mut caps,
+        &mut steps,
+    )?;
+    if caps.len() >= 2 {
+        caps[1] = Some(end);
+    }
+    Some((end, caps))
 }
 
 fn pcre_run_ops(
@@ -1412,6 +1903,13 @@ fn pcre_exec(
             let w = class_matches(atoms, *negated, hay, pos, prog)?;
             pcre_exec(prog, ops, *next, hay, pos + w, limit, caps, steps)
         }
+        Op::ClassExpr { expr, next } => {
+            if pos >= limit {
+                return None;
+            }
+            let w = class_expr_matches(expr, hay, pos, prog)?;
+            pcre_exec(prog, ops, *next, hay, pos + w, limit, caps, steps)
+        }
         Op::Look {
             prog: sub,
             start,
@@ -1434,6 +1932,23 @@ fn pcre_exec(
             } else {
                 None
             }
+        }
+        Op::Possessive { body, max, next } => {
+            let mut cur = pos;
+            let mut taken = 0u32;
+            loop {
+                if max.map(|m| taken >= m).unwrap_or(false) {
+                    break;
+                }
+                match pcre_exec(prog, ops, *body, hay, cur, limit, caps, steps) {
+                    Some(n) if n > cur => {
+                        cur = n;
+                        taken += 1;
+                    }
+                    _ => break,
+                }
+            }
+            pcre_exec(prog, ops, *next, hay, cur, limit, caps, steps)
         }
     }
 }
@@ -1477,6 +1992,123 @@ pub fn expand_replace(repl: &str, hay: &[u8], span: &Span, names: &[(String, u32
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prog(pat: &str, pcre: bool) -> Program {
+        Program::compile(
+            pat,
+            &CompileOpts {
+                ignore_case: false,
+                unicode: true,
+                multiline: false,
+                dotall: false,
+                pcre,
+                dialect: Dialect::Default,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pike_ordered_alt_and_captures() {
+        let p = prog(r"(a|ab)", false);
+        let sp = p.find_at(b"ab", 0).unwrap();
+        assert_eq!((sp.start, sp.end), (0, 1));
+        let p = prog(r"(?P<y>\d{4})-(?<m>\d{2})-(?<d>\d{2})", false);
+        let sp = p.find_at(b"dates: 2026-12-07!", 0).unwrap();
+        assert_eq!((sp.start, sp.end), (7, 17));
+        assert_eq!(&b"dates: 2026-12-07!"[sp.start..sp.end], b"2026-12-07");
+        assert_eq!(sp.caps[1], Some((7, 11)));
+    }
+
+    #[test]
+    fn pcre_lookaround_and_backref() {
+        let p = prog(r"foo(?=bar)", true);
+        assert!(p.is_match(b"foobar"));
+        assert!(!p.is_match(b"foobaz"));
+        let p = prog(r"(\w+)\s+\1", true);
+        assert!(p.is_match(b"hello hello"));
+        assert!(!p.is_match(b"hello world"));
+        let p = prog(r"(?<w>\w+)\s+\k<w>", true);
+        assert!(p.is_match(b"abc abc"));
+    }
+
+    #[test]
+    fn posix_classes_and_unicode_scripts() {
+        let p = prog(r"[[:digit:]]+", false);
+        assert!(p.is_match(b"42"));
+        assert!(!p.is_match(b"ab"));
+        let p = prog(r"\p{Greek}+", false);
+        assert!(p.is_match("αβ".as_bytes()));
+        assert!(!p.is_match(b"ab"));
+        let p = prog(r"\x41\u0042", false);
+        assert!(p.is_match(b"AB"));
+    }
+
+    #[test]
+    fn lazy_and_possessive_spans() {
+        let p = prog(r"a.*?b", false);
+        let sp = p.find_at(b"aXXbYY", 0).unwrap();
+        assert_eq!(sp.end, 4);
+        let p = prog(r"a*+a", true);
+        assert!(!p.is_match(b"aa"));
+        let greedy = prog(r"a{1,3}a", false);
+        assert!(greedy.is_match(b"aaa"));
+        let poss = prog(r"a{1,3}+a", false);
+        assert!(!poss.is_match(b"aaa"));
+        assert!(poss.is_match(b"aaaa"));
+    }
+
+    #[test]
+    fn nested_class_set_operators() {
+        let p = prog(r"[a-z&&[^aeiou]]", false);
+        assert!(p.is_match(b"b"));
+        assert!(!p.is_match(b"a"));
+        assert!(!p.is_match(b"1"));
+        let p = prog(r"[a-z--[aeiou]]", false);
+        assert!(p.is_match(b"z"));
+        assert!(!p.is_match(b"e"));
+        let p = prog(r"[[abc]~~[bcd]]", false);
+        assert!(p.is_match(b"a"));
+        assert!(p.is_match(b"d"));
+        assert!(!p.is_match(b"b"));
+        let p = prog(r"[[ab][cd]]", false);
+        assert!(p.is_match(b"a") && p.is_match(b"d") && !p.is_match(b"e"));
+        let pcre = Program::compile(
+            r"[a&&b]",
+            &CompileOpts {
+                ignore_case: false,
+                unicode: true,
+                multiline: false,
+                dotall: false,
+                pcre: true,
+                dialect: Dialect::Default,
+            },
+        )
+        .unwrap();
+        assert!(pcre.is_match(b"a"));
+        assert!(pcre.is_match(b"&"));
+        assert!(pcre.is_match(b"b"));
+        let rev = Program::compile(
+            r"[a--b]",
+            &CompileOpts {
+                ignore_case: false,
+                unicode: true,
+                multiline: false,
+                dotall: false,
+                pcre: true,
+                dialect: Dialect::Default,
+            },
+        )
+        .unwrap();
+        assert!(rev.is_match(b"-"));
+        assert!(rev.is_match(b"a"));
+        assert!(!rev.is_match(b"c"));
+    }
 }
 
 fn push_cap(out: &mut Vec<u8>, hay: &[u8], span: &Span, n: u32) {

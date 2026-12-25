@@ -1,6 +1,6 @@
 # Results: `bgrep`
 
-These numbers are from one Linux virtual machine on 25 December 2026. They are a rerunnable record, not a universal ranking.
+These numbers are from one Linux virtual machine on 26 December 2026. They are a rerunnable record, not a universal ranking.
 
 This page covers only the `bgrep` lane. The other Blood CLI tools are listed in [docs/suite.md](../suite.md) and have not been measured here yet.
 
@@ -26,15 +26,15 @@ Times are milliseconds. Lower is faster. Every row passed the stdout parity chec
 
 | Workload | `rg` | `rg` v3 | Blood `bgrep` | close port | fast `bgrep-rs` |
 |---|---:|---:|---:|---:|---:|
-| regex, one thread, 50 MB log | 70.650 ± 1.997 | 69.312 ± 2.027 | 125.313 ± 2.797 | 38.976 ± 1.577 | 44.284 ± 2.183 |
-| `pub fn`, one thread, compiler tree | 49.433 ± 0.701 | 51.655 ± 11.645 | 43.048 ± 0.649 | 49.590 ± 5.039 | 38.339 ± 1.024 |
-| count `NEEDLE_A` in 10,000 files | 20.307 ± 0.902 | 20.099 ± 0.935 | 17.335 ± 0.340 | 21.882 ± 1.256 | 9.650 ± 0.296 |
-| same count, `--sort path` | 50.238 ± 8.106 | 46.331 ± 1.006 | 14.684 ± 1.546 | 19.536 ± 0.506 | 11.979 ± 1.115 |
-| count `ERROR`, one thread | 9.971 ± 0.197 | 10.951 ± 1.156 | 11.540 ± 0.270 | 12.250 ± 0.596 | 8.346 ± 0.174 |
-| count `ERROR`, multi-thread | 8.179 ± 0.718 | 8.900 ± 0.967 | 5.170 ± 0.733 | 5.683 ± 0.959 | 3.927 ± 0.389 |
-| `pub fn`, multi-thread, compiler tree | 23.991 ± 1.361 | 21.917 ± 2.244 | 16.252 ± 2.513 | 17.336 ± 1.698 | 13.781 ± 1.098 |
-| `Lineage`, multi-thread, compiler tree | 18.073 ± 0.714 | 17.194 ± 1.050 | 13.127 ± 1.516 | 16.299 ± 1.100 | 12.511 ± 2.085 |
-| `VM_MAX_BYTES`, multi-thread, compiler tree | 17.388 ± 0.937 | 16.223 ± 1.009 | 12.017 ± 0.765 | 15.646 ± 0.702 | 11.431 ± 0.831 |
+| regex, one thread, 50 MB log | 72.564 ± 5.489 | 68.736 ± 1.650 | 129.307 ± 8.627 | 38.785 ± 1.834 | 43.403 ± 1.772 |
+| `pub fn`, one thread, compiler tree | 52.597 ± 3.364 | 49.464 ± 1.991 | 43.520 ± 0.580 | 48.992 ± 1.203 | 40.784 ± 2.107 |
+| count `NEEDLE_A` in 10,000 files | 26.771 ± 1.682 | 25.776 ± 1.420 | 22.856 ± 1.677 | 28.748 ± 2.227 | 14.225 ± 0.799 |
+| same count, `--sort path` | 54.959 ± 3.030 | 53.934 ± 4.145 | 16.776 ± 1.648 | 23.258 ± 0.922 | 12.850 ± 0.892 |
+| count `ERROR`, one thread | 12.914 ± 0.450 | 13.559 ± 0.399 | 13.524 ± 0.303 | 15.900 ± 0.331 | 10.933 ± 0.327 |
+| count `ERROR`, multi-thread | 11.367 ± 0.310 | 11.739 ± 0.301 | 6.043 ± 0.446 | 6.192 ± 0.625 | 5.122 ± 0.724 |
+| `pub fn`, multi-thread, compiler tree | 24.586 ± 0.915 | 22.893 ± 0.694 | 16.478 ± 0.855 | 18.606 ± 0.867 | 14.033 ± 0.843 |
+| `Lineage`, multi-thread, compiler tree | 18.843 ± 0.716 | 17.376 ± 0.742 | 13.699 ± 0.754 | 16.586 ± 0.892 | 11.906 ± 0.588 |
+| `VM_MAX_BYTES`, multi-thread, compiler tree | 17.641 ± 0.536 | 16.356 ± 0.485 | 12.391 ± 0.428 | 16.124 ± 0.683 | 11.426 ± 0.321 |
 
 ## Peak RSS
 
@@ -42,26 +42,25 @@ Peak resident memory in KiB, mean ± standard deviation.
 
 | Workload | `rg` | Blood `bgrep` | close port | fast `bgrep-rs` |
 |---|---:|---:|---:|---:|
-| regex, one thread, 50 MB log | 54846.8 ± 7.6 | 6758.0 ± 61.3 | 55590.0 ± 38.1 | 55878.0 ± 25.9 |
-| count `ERROR`, one thread | 54480.8 ± 48.0 | 6115.6 ± 142.3 | 52656.0 ± 77.2 | 51429.2 ± 996.8 |
-| count `ERROR`, multi-thread | 54284.0 ± 642.1 | 7709.2 ± 232.9 | 4644.0 ± 93.3 | 51720.0 ± 975.5 |
+| regex, one thread, 50 MB log | 53758.4 ± 2.1 | 6456.8 ± 82.3 | 55717.6 ± 46.8 | 55878.8 ± 19.4 |
+| count `ERROR`, one thread | 53413.6 ± 32.1 | 5914.0 ± 63.0 | 52778.8 ± 53.5 | 52066.8 ± 54.1 |
+| count `ERROR`, multi-thread | 53412.8 ± 32.1 | 7547.2 ± 188.7 | 4776.8 ± 82.1 | 52227.2 ± 84.8 |
 
-On the one-thread 50 MB log rows, the close port now maps the file the way current Blood source does for a serial explicit huge file, so peak RSS sits near 50 MiB. The Blood `bgrep` 0.1.9 binary on this machine still stays near 6–7 MiB. The multi-thread `ERROR` count keeps parallel `pread`, so that close-port row stays near 4.5 MiB.
+On the one-thread 50 MB log rows, the close port maps the file the way current Blood source does for a serial explicit huge file, so peak RSS sits near 50 MiB. The Blood `bgrep` 0.1.9 binary on this machine still stays near 6–7 MiB. The multi-thread `ERROR` count keeps parallel `pread`, so that close-port row stays near 4.8 MiB.
 
 ## How to read the tables
 
 Blood `bgrep` is faster than ripgrep on most of the multi-thread rows. That part matches the public claim.
 
-The close port now follows the remaining audited Blood paths: Windows listing and handle-relative opens, stdin, late-NUL handling, streaming `-z`, JSON replacements, in-place mmap for serial huge files, and Blood's walk batch limits. The nine published workloads still match ripgrep stdout.
+The close port now follows Blood's remaining regex surfaces as well: nested class set operators, POSIX BRE/ERE, Teddy `-i` fold twins, and bounded possessive repeats. The nine published workloads still match ripgrep stdout.
 
-The one-thread regex row is 38.976 ± 1.577 ms. The multi-thread `ERROR` count is 5.683 ± 0.959 ms against Blood's 5.170 ± 0.733 ms.
+The one-thread regex row is 38.785 ± 1.834 ms. The multi-thread `ERROR` count is 6.192 ± 0.625 ms against Blood's 6.043 ± 0.446 ms.
 
-The tree-count rows are slower than the previous close-port measurement after the walk batch limits: 21.882 ± 1.256 ms unsorted and 19.536 ± 0.506 ms sorted.
+The tree-count rows remain slower than Blood: 28.748 ± 2.227 ms unsorted and 23.258 ± 0.922 ms sorted.
 
 The careful conclusion is limited:
 
-- The close port follows Blood's streaming, prefilter, required-literal ranking, Teddy scan, DFA verification, count, walk, ignore, cache, mmap, and CLI strategy more closely than the previous port.
-- The Blood `bgrep` 0.1.9 binary and the current Blood source do not show the same one-thread log RSS on this machine.
+- The close port follows Blood's streaming, prefilter, required-literal ranking, Teddy scan, DFA verification, count, walk, ignore, cache, mmap, DFS sorted walk, CLI, and regex strategy.
 - A close port that copies Blood's strategy can beat Blood `bgrep` on a row. That supports the claim that strategy and engineering matter, and it does not by itself prove a language result.
 - Neither result settles the same question for `bjq`, `bsed`, `bsort`, or the other Blood tools.
 

@@ -75,6 +75,9 @@ impl ByteMatcher {
         if pattern.bytes().any(|b| b >= 0x80) {
             return Err("non-ascii pattern".into());
         }
+        if class_needs_set_ops(pattern) {
+            return Err("nested class or set operator".into());
+        }
         let ast = parse(pattern)?;
         let anchored = force_anchored || ast_anchored_start(&ast);
         let needs_end = ast_needs_end(&ast);
@@ -116,6 +119,58 @@ fn ast_needs_end(ast: &Ast) -> bool {
         Ast::Repeat { inner, min, .. } if *min > 0 => ast_needs_end(inner),
         _ => false,
     }
+}
+
+fn class_needs_set_ops(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'[' {
+            i += 1;
+            if b.get(i) == Some(&b'^') {
+                i += 1;
+            }
+            if b.get(i) == Some(&b']') {
+                i += 1;
+            }
+            let mut depth = 1i32;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'[' {
+                    if b.get(i + 1) != Some(&b':') {
+                        return true;
+                    }
+                }
+                if i + 1 < b.len()
+                    && matches!(b[i], b'&' | b'-' | b'~')
+                    && b[i + 1] == b[i]
+                    && b[i] != b'-'
+                {
+                    return true;
+                }
+                if i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+                    // `--` is a set difference in the default dialect.
+                    return true;
+                }
+                if b[i] == b']' {
+                    depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn parse(pattern: &str) -> Result<Ast, String> {
