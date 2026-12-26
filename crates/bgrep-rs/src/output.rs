@@ -22,7 +22,7 @@ pub struct OutBuf {
 impl OutBuf {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(FLUSH_AT),
+            buf: Vec::with_capacity(64 * 1024),
             line_buffered: false,
         }
     }

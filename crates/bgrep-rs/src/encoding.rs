@@ -15,6 +15,23 @@ pub fn decode(data: &[u8], encoding: Encoding) -> Vec<u8> {
     }
 }
 
+pub fn decode_bom(data: &[u8]) -> Option<Vec<u8>> {
+    if data.starts_with(&[0xEF, 0xBB, 0xBF])
+        || data.starts_with(&[0xFF, 0xFE])
+        || data.starts_with(&[0xFE, 0xFF])
+    {
+        Some(decode_auto(data))
+    } else {
+        None
+    }
+}
+
+pub fn has_bom(data: &[u8]) -> bool {
+    data.starts_with(&[0xEF, 0xBB, 0xBF])
+        || data.starts_with(&[0xFF, 0xFE])
+        || data.starts_with(&[0xFE, 0xFF])
+}
+
 fn decode_auto(data: &[u8]) -> Vec<u8> {
     if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return data[3..].to_vec();

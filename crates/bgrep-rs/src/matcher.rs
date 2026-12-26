@@ -361,12 +361,60 @@ fn push_cap(out: &mut Vec<u8>, hay: &[u8], span: &Span, n: usize) {
 }
 
 fn regex_prefilters(pattern: &str) -> Vec<Vec<u8>> {
-    let bytes = pattern.as_bytes();
+    let alts = split_top_alternatives(pattern.as_bytes());
+    if alts.len() > 1 {
+        let mut out = Vec::new();
+        for alt in alts {
+            let part = regex_prefilters_one(alt);
+            if part.is_empty() {
+                return Vec::new();
+            }
+            out.extend(part);
+        }
+        return out;
+    }
+    regex_prefilters_one(pattern.as_bytes())
+}
+
+fn split_top_alternatives(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => i = skip_class(bytes, i).unwrap_or(bytes.len()),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'|' if depth == 0 => {
+                out.push(&bytes[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push(&bytes[start..]);
+    out
+}
+
+fn regex_prefilters_one(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut best: Vec<Vec<u8>> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'[' {
             i = skip_class(bytes, i).unwrap_or(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'(' && i + 1 < bytes.len() && bytes[i + 1] == b'?' {
+            i = skip_group_prefix(bytes, i);
             continue;
         }
         if is_meta(bytes[i]) {
@@ -377,7 +425,10 @@ fn regex_prefilters(pattern: &str) -> Vec<Vec<u8>> {
         while i < bytes.len() && !is_meta(bytes[i]) {
             i += 1;
         }
-        let lit = &bytes[start..i];
+        let mut lit = &bytes[start..i];
+        if i < bytes.len() && matches!(bytes[i], b'?' | b'*') && !lit.is_empty() {
+            lit = &lit[..lit.len() - 1];
+        }
         if lit.len() < 3 {
             continue;
         }
@@ -403,6 +454,29 @@ fn regex_prefilters(pattern: &str) -> Vec<Vec<u8>> {
         }
     }
     best
+}
+
+fn skip_group_prefix(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    if i < bytes.len() && bytes[i] == b':' {
+        return i + 1;
+    }
+    if i < bytes.len() && (bytes[i] == b'P' || bytes[i] == b'<') {
+        while i < bytes.len() && bytes[i] != b'>' && bytes[i] != b')' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            return i + 1;
+        }
+    }
+    while i < bytes.len() && bytes[i] != b')' && bytes[i] != b':' {
+        i += 1;
+    }
+    if i < bytes.len() {
+        i + 1
+    } else {
+        i
+    }
 }
 
 fn skip_class(bytes: &[u8], start: usize) -> Option<usize> {

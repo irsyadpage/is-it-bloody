@@ -13,7 +13,12 @@ pub struct RunStats {
     pub files_searched: u64,
     pub files_matched: u64,
     pub bytes_searched: u64,
+    pub bytes_printed: u64,
     pub started: Option<std::time::Instant>,
+    pub file_bytes: u64,
+    pub base_matches: u64,
+    pub base_lines: u64,
+    pub base_printed: u64,
 }
 
 pub fn search_rich(
@@ -28,7 +33,13 @@ pub fn search_rich(
 ) -> bool {
     stats.files_searched += 1;
     stats.bytes_searched += data.len() as u64;
-    stats.started = Some(std::time::Instant::now());
+    if stats.started.is_none() {
+        stats.started = Some(std::time::Instant::now());
+    }
+    stats.file_bytes = data.len() as u64;
+    stats.base_matches = stats.matches;
+    stats.base_lines = stats.matched_lines;
+    stats.base_printed = stats.bytes_printed;
     let shown = display_path(path, cli);
     if let Some(nul) = first_nul(data) {
         if !cli.text && !cli.null_data {
@@ -36,6 +47,7 @@ pub fn search_rich(
                 return false;
             }
             let before = &data[..nul];
+            stats.file_bytes = before.len() as u64;
             let hit = search_records(before, matcher, cli, with_filename, &shown, out, stats);
             if hit || cli.binary || explicit {
                 if hit && !cli.quiet && !cli.json {
@@ -150,30 +162,80 @@ fn search_multiline(
     if cli.mode == Mode::FilesWithoutMatch {
         return false;
     }
+    let printed_before = out.as_slice().len();
+    if cli.json && !cli.quiet {
+        write_json_begin(out, path);
+    }
     for span in &spans {
         stats.matches += 1;
-        stats.matched_lines += 1;
+        stats.matched_lines += matched_line_count(data, span.start, span.end);
         if cli.quiet {
             continue;
         }
-        let body = if let Some(repl) = &cli.replace {
-            matcher.expand_replace(repl, data, span)
-        } else {
-            data[span.start..span.end].to_vec()
-        };
-        write_match_line(
-            out,
-            cli,
-            matcher,
-            with_filename,
-            path,
-            line_number_at(data, span.start),
-            column_at(data, span.start),
-            span.start as u64,
-            &body,
-        );
+        if cli.only_matching || cli.replace.is_some() {
+            let body = if let Some(repl) = &cli.replace {
+                matcher.expand_replace(repl, data, span)
+            } else {
+                data[span.start..span.end].to_vec()
+            };
+            write_match_line(
+                out,
+                cli,
+                matcher,
+                with_filename,
+                path,
+                line_number_at(data, span.start),
+                column_at(data, span.start),
+                span.start as u64,
+                &body,
+            );
+            continue;
+        }
+        let mut at = span.start;
+        let end = span.end.max(span.start);
+        while at < end || (at == span.start && span.start == span.end) {
+            let line_start = match memchr::memrchr(b'\n', &data[..at]) {
+                Some(i) => i + 1,
+                None => 0,
+            };
+            let line_end = match memchr::memchr(b'\n', &data[at.min(data.len())..]) {
+                Some(i) => at + i,
+                None => data.len(),
+            };
+            write_match_line(
+                out,
+                cli,
+                matcher,
+                with_filename,
+                path,
+                line_number_at(data, line_start),
+                column_at(data, span.start.max(line_start)),
+                line_start as u64,
+                &data[line_start..line_end],
+            );
+            if line_end >= data.len() || line_end + 1 >= end {
+                break;
+            }
+            at = line_end + 1;
+        }
+    }
+    if cli.json && !cli.quiet {
+        stats.bytes_printed += out.as_slice().len().saturating_sub(printed_before) as u64;
+        write_json_end(out, path, stats);
     }
     true
+}
+
+fn matched_line_count(data: &[u8], start: usize, end: usize) -> u64 {
+    if start >= end || start >= data.len() {
+        return 1;
+    }
+    let end = end.min(data.len());
+    let mut lines = data[start..end].iter().filter(|&&b| b == b'\n').count() as u64;
+    if data[end - 1] != b'\n' {
+        lines += 1;
+    }
+    lines.max(1)
 }
 
 struct Rec<'a> {
@@ -247,6 +309,7 @@ fn print_lines(
         }
         return false;
     }
+    let printed_before = out.as_slice().len();
     if cli.json {
         write_json_begin(out, path);
     } else if cli.heading == Some(true) && with_filename {
@@ -256,12 +319,22 @@ fn print_lines(
     let context = cli.before > 0 || cli.after > 0;
     if context && !cli.passthru {
         print_context(lines, &matched_idx, matcher, cli, with_filename, path, out, stats);
+        stats.bytes_printed += out.as_slice().len().saturating_sub(printed_before) as u64;
         if cli.json {
             write_json_end(out, path, stats);
         }
         return true;
     }
-    for &i in &matched_idx {
+    let order: Vec<usize> = if cli.passthru {
+        (0..lines.len()).collect()
+    } else {
+        matched_idx.clone()
+    };
+    for i in order {
+        if cli.passthru && !matched_idx.contains(&i) {
+            write_plain_line(out, cli, with_filename && cli.heading != Some(true), path, &lines[i], true);
+            continue;
+        }
         let line = &lines[i];
         stats.matched_lines += 1;
         if cli.json {
@@ -277,7 +350,7 @@ fn print_lines(
                     cli.replace.as_deref(),
                 );
             }
-        } else if cli.only_matching || cli.replace.is_some() || cli.vimgrep {
+        } else if cli.only_matching || (cli.replace.is_some() && !cli.vimgrep) {
             let spans = matcher.find_all_spans(line.body);
             for span in spans {
                 stats.matches += 1;
@@ -308,9 +381,13 @@ fn print_lines(
                     &piece,
                 );
             }
-        } else {
-            stats.matches += 1;
-            if !cli.quiet {
+        } else if cli.vimgrep {
+            let spans = matcher.find_all_spans(line.body);
+            for span in spans {
+                stats.matches += 1;
+                if cli.quiet {
+                    continue;
+                }
                 let body = if let Some(repl) = &cli.replace {
                     replace_all(line.body, matcher, repl)
                 } else {
@@ -323,20 +400,39 @@ fn print_lines(
                     with_filename && cli.heading != Some(true),
                     path,
                     line.line_no,
-                    1,
+                    (span.start + 1) as u64,
+                    (line.start + span.start) as u64,
+                    &body,
+                );
+            }
+        } else {
+            stats.matches += 1;
+            if !cli.quiet {
+                let body = if let Some(repl) = &cli.replace {
+                    replace_all(line.body, matcher, repl)
+                } else {
+                    line.body.to_vec()
+                };
+                let column = matcher
+                    .find_all_spans(line.body)
+                    .first()
+                    .map(|span| (span.start + 1) as u64)
+                    .unwrap_or(1);
+                write_match_line(
+                    out,
+                    cli,
+                    matcher,
+                    with_filename && cli.heading != Some(true),
+                    path,
+                    line.line_no,
+                    column,
                     line.start as u64,
                     if cli.json { line.body } else { &body },
                 );
             }
         }
     }
-    if cli.passthru {
-        for (i, line) in lines.iter().enumerate() {
-            if !matched_idx.contains(&i) {
-                write_plain_line(out, cli, with_filename && cli.heading != Some(true), path, line, true);
-            }
-        }
-    }
+    stats.bytes_printed += out.as_slice().len().saturating_sub(printed_before) as u64;
     if cli.json {
         write_json_end(out, path, stats);
     }
@@ -456,7 +552,7 @@ fn write_match_line(
             if cli.max_columns_preview {
                 line.truncate(max as usize);
             } else {
-                line = format!("[Omitted long line with {} matches]", 1).into_bytes();
+                line = b"[Omitted long matching line]".to_vec();
             }
         }
     }
@@ -639,19 +735,28 @@ fn write_json_end(out: &mut OutBuf, path: &str, stats: &RunStats) {
         .map(elapsed_ns_since)
         .unwrap_or(0);
     push_json_duration(out, elapsed, false);
+    let matches = stats.matches.saturating_sub(stats.base_matches);
+    let matched_lines = stats.matched_lines.saturating_sub(stats.base_lines);
+    let bytes_printed = stats.bytes_printed.saturating_sub(stats.base_printed);
     out.extend(br#","searches":1,"searches_with_match":"#);
-    out.extend(if stats.matched_lines > 0 || stats.matches > 0 {
+    out.extend(if matched_lines > 0 || matches > 0 {
         b"1"
     } else {
         b"0"
     });
     out.extend(br#","bytes_searched":"#);
-    out.extend(stats.bytes_searched.to_string().as_bytes());
-    out.extend(br#","bytes_printed":0,"matched_lines":"#);
-    out.extend(stats.matched_lines.to_string().as_bytes());
+    out.extend(stats.file_bytes.to_string().as_bytes());
+    out.extend(br#","bytes_printed":"#);
+    out.extend(bytes_printed.to_string().as_bytes());
+    out.extend(br#","matched_lines":"#);
+    out.extend(matched_lines.to_string().as_bytes());
     out.extend(br#","matches":"#);
-    out.extend(stats.matches.to_string().as_bytes());
+    out.extend(matches.to_string().as_bytes());
     out.extend(b"}}}\n");
+}
+
+pub fn json_summary_wanted(cli: &Cli) -> bool {
+    cli.json && cli.mode == Mode::Lines
 }
 
 fn write_json_data(out: &mut OutBuf, data: &[u8]) {
@@ -733,7 +838,9 @@ fn format_stats_secs(total_ns: u64) -> String {
 pub fn write_json_summary(out: &mut OutBuf, stats: &RunStats, elapsed_ns: u64) {
     out.extend(br#"{"data":{"elapsed_total":"#);
     push_json_duration(out, elapsed_ns, true);
-    out.extend(br#","stats":{"bytes_printed":0,"bytes_searched":"#);
+    out.extend(br#","stats":{"bytes_printed":"#);
+    out.extend(stats.bytes_printed.to_string().as_bytes());
+    out.extend(br#","bytes_searched":"#);
     out.extend(stats.bytes_searched.to_string().as_bytes());
     out.extend(br#","elapsed":"#);
     push_json_duration(out, elapsed_ns, true);
@@ -765,11 +872,25 @@ fn json_escape(body: &[u8]) -> String {
     s
 }
 
-pub fn write_stats(out: &mut OutBuf, stats: &RunStats) {
-    out.extend(format!(
-        "\n{} matches\n{} matched lines\n{} files contained matches\n{} files searched\n{} bytes searched\n",
-        stats.matches, stats.matched_lines, stats.files_matched, stats.files_searched, stats.bytes_searched
-    ).as_bytes());
+pub fn write_stats(out: &mut OutBuf, stats: &RunStats, total_ns: u64) {
+    let search_ns = stats
+        .started
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    out.extend(
+        format!(
+            "\n{} matches\n{} matched lines\n{} files contained matches\n{} files searched\n{} bytes printed\n{} bytes searched\n{:.6} seconds spent searching\n{:.6} seconds total\n",
+            stats.matches,
+            stats.matched_lines,
+            stats.files_matched,
+            stats.files_searched,
+            stats.bytes_printed,
+            stats.bytes_searched,
+            search_ns as f64 / 1_000_000_000.0,
+            total_ns as f64 / 1_000_000_000.0,
+        )
+        .as_bytes(),
+    );
 }
 
 fn display_path(path: &str, cli: &Cli) -> String {

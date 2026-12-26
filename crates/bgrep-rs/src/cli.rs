@@ -880,8 +880,6 @@ impl Cli {
             || self.pretty
             || self.encoding != Encoding::Auto
             || self.search_zip
-            || self.text
-            || self.binary
             || self.invert
             || self.max_count.is_some()
             || self.line_regexp

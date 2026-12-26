@@ -12,7 +12,7 @@ use std::path::Path;
 use memmap2::Mmap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const READ_BLOCK: usize = 64 * 1024;
+const READ_BLOCK: usize = 512 * 1024;
 static MMAP_NEVER: AtomicBool = AtomicBool::new(false);
 static MMAP_ALWAYS: AtomicBool = AtomicBool::new(false);
 
@@ -32,7 +32,7 @@ fn mmap_allowed(len_hint: usize) -> bool {
 }
 
 thread_local! {
-    static READ_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256 * 1024));
+    static READ_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(512 * 1024));
 }
 
 pub enum FileBytes {
@@ -172,7 +172,46 @@ fn open_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     }
 }
 
+pub fn mmap_always() -> bool {
+    MMAP_ALWAYS.load(Ordering::Relaxed)
+}
+
 pub fn looks_binary(data: &[u8]) -> bool {
     let n = data.len().min(64 * 1024);
     memchr::memchr(0, &data[..n]).is_some()
+}
+
+/// Positional read that does not move a shared file cursor.
+pub fn pread_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, buf);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positional read is not available on this platform",
+        ))
+    }
+}
+
+pub fn pread_fill(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match pread_at(file, offset + filled as u64, &mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
 }

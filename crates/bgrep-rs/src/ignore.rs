@@ -6,10 +6,12 @@
 //! `--no-ignore` turns the ignore stack off. Explicit file arguments are still
 //! searched.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::cli::Cli;
@@ -33,7 +35,15 @@ struct DirRules {
 static CACHE: Mutex<Option<HashMap<PathBuf, DirRules>>> = Mutex::new(None);
 static GIT_CACHE: Mutex<Option<HashMap<PathBuf, Option<PathBuf>>>> = Mutex::new(None);
 static PLAIN_CACHE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+static NO_GIT: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 static GLOBAL_RULES: Mutex<Option<Vec<Rule>>> = Mutex::new(None);
+static GLOBAL_READY: AtomicBool = AtomicBool::new(false);
+static GLOBAL_EMPTY: AtomicBool = AtomicBool::new(true);
+
+thread_local! {
+    static PLAIN_TL: RefCell<HashMap<PathBuf, bool>> = RefCell::new(HashMap::new());
+    static LAST_PLAIN: RefCell<Option<(PathBuf, bool)>> = const { RefCell::new(None) };
+}
 
 #[allow(dead_code)]
 pub fn skip_walk_entry(parent: &Path, name: &OsStr, is_dir: bool, cli: &Cli) -> bool {
@@ -50,10 +60,13 @@ pub fn skip_walk_entry_hidden(
     if !cli.hidden && hidden {
         return true;
     }
-    if extra_ignore_hit(&parent.join(name), is_dir, cli) {
+    if !cli.ignore_files.is_empty() && extra_ignore_hit(&parent.join(name), is_dir, cli) {
         return true;
     }
     if cli.no_ignore {
+        return false;
+    }
+    if directory_has_no_ignore_rules(parent, cli) {
         return false;
     }
     is_ignored(&parent.join(name), is_dir, cli)
@@ -166,17 +179,36 @@ fn is_ignored(path: &Path, is_dir: bool, cli: &Cli) -> bool {
     ignored
 }
 
-fn directory_has_no_ignore_rules(dir: &Path, cli: &Cli) -> bool {
+pub fn directory_has_no_ignore_rules(dir: &Path, cli: &Cli) -> bool {
+    if let Some(hit) = LAST_PLAIN.with(|last| {
+        last.borrow()
+            .as_ref()
+            .and_then(|(cached, plain)| (cached.as_path() == dir).then_some(*plain))
+    }) {
+        return hit && global_allows_plain(cli);
+    }
+    if let Some(hit) = PLAIN_TL.with(|cache| cache.borrow().get(dir).copied()) {
+        LAST_PLAIN.with(|last| {
+            *last.borrow_mut() = Some((dir.to_path_buf(), hit));
+        });
+        return hit && global_allows_plain(cli);
+    }
     {
         let cache = PLAIN_CACHE.lock().unwrap();
         if let Some(map) = cache.as_ref() {
             if let Some(hit) = map.get(dir) {
-                return *hit && global_rules().is_empty();
+                PLAIN_TL.with(|tl| {
+                    tl.borrow_mut().insert(dir.to_path_buf(), *hit);
+                });
+                LAST_PLAIN.with(|last| {
+                    *last.borrow_mut() = Some((dir.to_path_buf(), *hit));
+                });
+                return *hit && global_allows_plain(cli);
             }
         }
     }
     let mut current = Some(dir.to_path_buf());
-    let mut plain = global_rules().is_empty() || cli.no_ignore_global || cli.no_ignore_vcs;
+    let mut plain = global_allows_plain(cli);
     while let Some(item) = current {
         let rules = load_dir_rules(&item, cli);
         if (!cli.no_ignore_dot && !rules.ignore.is_empty())
@@ -191,7 +223,58 @@ fn directory_has_no_ignore_rules(dir: &Path, cli: &Cli) -> bool {
     cache
         .get_or_insert_with(HashMap::new)
         .insert(dir.to_path_buf(), plain);
+    PLAIN_TL.with(|tl| {
+        tl.borrow_mut().insert(dir.to_path_buf(), plain);
+    });
+    LAST_PLAIN.with(|last| {
+        *last.borrow_mut() = Some((dir.to_path_buf(), plain));
+    });
     plain
+}
+
+fn global_allows_plain(cli: &Cli) -> bool {
+    cli.no_ignore_global || cli.no_ignore_vcs || global_rules_empty()
+}
+
+fn global_rules_empty() -> bool {
+    if GLOBAL_READY.load(Ordering::Relaxed) {
+        return GLOBAL_EMPTY.load(Ordering::Relaxed);
+    }
+    global_rules().is_empty()
+}
+
+/// Record a directory listing so missing ignore files are not opened later.
+pub fn note_listing<'a>(dir: &Path, names: impl IntoIterator<Item = &'a OsStr>) {
+    let mut has_rules = false;
+    let mut has_git = false;
+    for name in names {
+        if name == ".ignore" || name == ".rgignore" || name == ".gitignore" {
+            has_rules = true;
+        } else if name == ".git" {
+            has_git = true;
+        }
+    }
+    if !has_rules && !has_git {
+        let mut cache = CACHE.lock().unwrap();
+        cache
+            .get_or_insert_with(HashMap::new)
+            .entry(dir.to_path_buf())
+            .or_insert_with(DirRules::default);
+    }
+    if !has_git {
+        let mut cache = NO_GIT.lock().unwrap();
+        cache
+            .get_or_insert_with(HashSet::new)
+            .insert(dir.to_path_buf());
+    }
+}
+
+fn known_no_git(dir: &Path) -> bool {
+    NO_GIT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|set| set.contains(dir))
 }
 
 fn git_root(path: &Path) -> Option<PathBuf> {
@@ -211,7 +294,7 @@ fn git_root(path: &Path) -> Option<PathBuf> {
     let mut current = Some(start.clone());
     let mut found = None;
     while let Some(dir) = current {
-        if dir.join(".git").exists() {
+        if !known_no_git(&dir) && dir.join(".git").exists() {
             found = Some(dir);
             break;
         }
@@ -292,12 +375,16 @@ fn global_rules() -> Vec<Rule> {
     {
         let cache = GLOBAL_RULES.lock().unwrap();
         if let Some(rules) = cache.as_ref() {
+            GLOBAL_EMPTY.store(rules.is_empty(), Ordering::Relaxed);
+            GLOBAL_READY.store(true, Ordering::Relaxed);
             return rules.clone();
         }
     }
     let rules = resolve_global_ignore()
         .map(|p| read_rules(&p, false))
         .unwrap_or_default();
+    GLOBAL_EMPTY.store(rules.is_empty(), Ordering::Relaxed);
+    GLOBAL_READY.store(true, Ordering::Relaxed);
     *GLOBAL_RULES.lock().unwrap() = Some(rules.clone());
     rules
 }

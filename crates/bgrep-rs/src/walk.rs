@@ -176,13 +176,42 @@ pub fn list_dir_sorted_at(dir: &Path, cli: &Cli, depth: usize) -> Result<Vec<Lis
 }
 
 pub fn list_dir_raw(dir: &Path, cli: &Cli) -> Result<Vec<ListedEntry>, String> {
+    if !cli.follow {
+        let children = list_children(dir)?;
+        let mut out = Vec::with_capacity(children.len());
+        for child in children {
+            let hidden = if cfg!(windows) {
+                is_hidden(&dir.join(&child.name), &child.name)
+            } else {
+                child.name.to_string_lossy().starts_with('.')
+            };
+            out.push(ListedEntry {
+                name: child.name,
+                is_dir: child.is_dir,
+                is_file: child.is_file,
+                hidden,
+            });
+        }
+        crate::ignore::note_listing(dir, out.iter().map(|entry| entry.name.as_os_str()));
+        return Ok(out);
+    }
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = Vec::new();
     for entry in entries.filter_map(|e| e.ok()) {
         let name = entry.file_name();
-        let path = dir.join(&name);
-        let hidden = is_hidden(&path, &name);
-        let (is_dir, is_file) = classify(&path, cli.follow)?;
+        let hidden = if cfg!(windows) || cli.follow {
+            is_hidden(&dir.join(&name), &name)
+        } else {
+            name.to_string_lossy().starts_with('.')
+        };
+        let (is_dir, is_file) = if cli.follow {
+            classify(&dir.join(&name), true)?
+        } else {
+            match entry.file_type() {
+                Ok(ty) if !ty.is_symlink() => (ty.is_dir(), ty.is_file()),
+                _ => classify(&dir.join(&name), false)?,
+            }
+        };
         out.push(ListedEntry {
             name,
             is_dir,
@@ -190,6 +219,7 @@ pub fn list_dir_raw(dir: &Path, cli: &Cli) -> Result<Vec<ListedEntry>, String> {
             hidden,
         });
     }
+    crate::ignore::note_listing(dir, out.iter().map(|entry| entry.name.as_os_str()));
     Ok(out)
 }
 
@@ -395,18 +425,18 @@ fn walk_dir(
     for entry in children {
         let name = entry.name;
         let name_str = name.to_string_lossy();
-        let path = dir.join(&name);
         if skip_walk_entry_hidden(dir, &name, entry.is_dir, cli, entry.hidden) {
             continue;
         }
         let child_display = child_display(display, &name_str);
         if entry.is_dir {
+            let path = dir.join(&name);
             if should_enter_dir(dir, &name, depth + 1, cli) && (!cli.follow || remember_dir(&path)) {
                 walk_dir(&path, &child_display, cli, depth + 1, out)?;
             }
-        } else if entry.is_file && file_allowed(&path, &child_display, cli) {
+        } else if entry.is_file && file_allowed(Path::new(&name), &child_display, cli) {
             out.push(SearchPath {
-                fs_path: path,
+                fs_path: dir.join(&name),
                 display: child_display,
                 walked: true,
             });
@@ -545,6 +575,138 @@ fn glob_class(pat: &[u8], ch: u8) -> Option<(bool, usize)> {
     } else {
         None
     }
+}
+
+pub struct Child {
+    pub name: std::ffi::OsString,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+/// List one directory. On Linux this uses `getdents64` and the directory
+/// entry type, so a normal file or directory does not need an extra `stat`.
+pub fn list_children(dir: &Path) -> Result<Vec<Child>, String> {
+    list_children_open(dir).map(|(_, children)| children)
+}
+
+/// List a directory and keep the directory handle so files can be opened
+/// with `openat` without a second path lookup.
+pub fn list_children_open(dir: &Path) -> Result<(Option<fs::File>, Vec<Child>), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(listed) = list_children_linux(dir) {
+            return Ok(listed);
+        }
+    }
+    let children = list_children_std(dir)?;
+    Ok((fs::File::open(dir).ok(), children))
+}
+
+fn list_children_std(dir: &Path) -> Result<Vec<Child>, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut out = Vec::new();
+    let mut saw_ignore_name = false;
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        if name == ".ignore" || name == ".rgignore" || name == ".gitignore" || name == ".git" {
+            saw_ignore_name = true;
+        }
+        let (is_dir, is_file) = match entry.file_type() {
+            Ok(ty) if !ty.is_symlink() => (ty.is_dir(), ty.is_file()),
+            _ => continue,
+        };
+        out.push(Child {
+            name,
+            is_dir,
+            is_file,
+        });
+    }
+    if !saw_ignore_name {
+        crate::ignore::note_listing(dir, std::iter::empty());
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn list_children_linux(dir: &Path) -> std::io::Result<(Option<fs::File>, Vec<Child>)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    let fd = file.as_raw_fd();
+    let mut buf = [0u8; 32 * 1024];
+    let mut out = Vec::new();
+    let mut saw_ignore_name = false;
+    loop {
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + 19 <= n {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 19 || off + reclen > n {
+                break;
+            }
+            let dtype = buf[off + 18];
+            let name_bytes = &buf[off + 19..off + reclen];
+            let end = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            let name = &name_bytes[..end];
+            off += reclen;
+            if name.is_empty() || name == b"." || name == b".." {
+                continue;
+            }
+            if name == b".ignore" || name == b".rgignore" || name == b".gitignore" || name == b".git"
+            {
+                saw_ignore_name = true;
+            }
+            let (is_dir, is_file) = match dtype {
+                libc::DT_DIR => (true, false),
+                libc::DT_REG => (false, true),
+                libc::DT_UNKNOWN => {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    let c_name = std::ffi::CString::new(name).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "name contains NUL")
+                    })?;
+                    let rc = unsafe {
+                        libc::fstatat(fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                    };
+                    if rc != 0 {
+                        continue;
+                    }
+                    let mode = st.st_mode;
+                    (
+                        mode & libc::S_IFMT == libc::S_IFDIR,
+                        mode & libc::S_IFMT == libc::S_IFREG,
+                    )
+                }
+                _ => (false, false),
+            };
+            if !is_dir && !is_file {
+                continue;
+            }
+            out.push(Child {
+                name: std::ffi::OsString::from_vec(name.to_vec()),
+                is_dir,
+                is_file,
+            });
+        }
+    }
+    if !saw_ignore_name {
+        crate::ignore::note_listing(dir, std::iter::empty());
+    }
+    Ok((Some(file), out))
 }
 
 pub fn display_path(raw: &str) -> String {
