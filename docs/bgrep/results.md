@@ -2,6 +2,8 @@
 
 These numbers are from one Linux virtual machine on 26 December 2026. They are a rerunnable record, not a universal ranking.
 
+A later fresh run of fast `bgrep-rs` against Blood `bgrep`, from commit `f3c9a5c` on 27 December 2026 UTC, is in [results-fast-vs-blood-2026-12-27.md](results-fast-vs-blood-2026-12-27.md).
+
 This page covers only the `bgrep` lane. The other Blood CLI tools are listed in [docs/suite.md](../suite.md) and have not been measured here yet.
 
 The table has both Rust implementations: the close port `bgrep-rs-port`, and the fast implementation `bgrep-rs`.

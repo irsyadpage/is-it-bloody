@@ -38,6 +38,7 @@ Read the caveats before quoting the table:
 
 - [docs/goal.md](docs/goal.md) — the question and the two implementations
 - [docs/bgrep/results.md](docs/bgrep/results.md) — numbers, machine, and limits
+- [docs/bgrep/results-fast-vs-blood-2026-12-27.md](docs/bgrep/results-fast-vs-blood-2026-12-27.md) — fresh fast-versus-Blood run
 - [docs/methodology.md](docs/methodology.md) — how a timing is accepted
 - [docs/bgrep/implementation.md](docs/bgrep/implementation.md) — what `bgrep-rs` actually does
 - [docs/roadmap.md](docs/roadmap.md) — what to build next
