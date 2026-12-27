@@ -57,10 +57,15 @@ pub fn skip_walk_entry_hidden(
     cli: &Cli,
     hidden: bool,
 ) -> bool {
-    if !cli.hidden && hidden {
+    let path = parent.join(name);
+    let whitelisted = !is_dir && crate::walk::glob_whitelists(&path, cli);
+    if !cli.hidden && hidden && !whitelisted {
         return true;
     }
-    if !cli.ignore_files.is_empty() && extra_ignore_hit(&parent.join(name), is_dir, cli) {
+    if whitelisted {
+        return false;
+    }
+    if !cli.ignore_files.is_empty() && extra_ignore_hit(&path, is_dir, cli) {
         return true;
     }
     if cli.no_ignore {

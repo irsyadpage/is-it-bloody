@@ -55,6 +55,11 @@ fn run() -> Result<ExitCode, String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let args = cli::load_config_args(&raw)?;
     let cli = Cli::parse(args)?;
+    for name in cli.types.iter().chain(cli.types_not.iter()) {
+        if !cli.type_table.known(name) {
+            return Err(format!("unrecognized file type: {name}"));
+        }
+    }
     if cli.help {
         print!("{}", cli::HELP);
         return Ok(ExitCode::SUCCESS);
@@ -93,6 +98,12 @@ fn run() -> Result<ExitCode, String> {
         } else {
             ExitCode::SUCCESS
         });
+    }
+
+    // ripgrep and Blood bgrep treat -m 0 as no matches, including --json/--stats,
+    // and they skip regex compilation so an invalid pattern is not an error.
+    if cli.max_count == Some(0) {
+        return Ok(ExitCode::from(1));
     }
 
     let matcher = Matcher::new(&cli)?;
@@ -399,7 +410,7 @@ fn walk_search_seq_dir<W: std::io::Write>(
                 matched = true;
             }
         } else if entry.is_file {
-            if file_passes_filters(&name, display, &name_str, cli, file_display) {
+            if file_passes_filters(dir, &name, display, &name_str, cli, file_display) {
                 let hit = if let Some(dir_file) = dir_file.as_ref() {
                     search_at_into(
                         dir_file,
@@ -451,6 +462,7 @@ fn search_sequential(
 }
 
 fn file_passes_filters(
+    dir: &std::path::Path,
     name: &std::ffi::OsStr,
     display: &str,
     name_str: &str,
@@ -463,7 +475,7 @@ fn file_passes_filters(
         return true;
     }
     walk::fill_child_display(file_display, display, name_str);
-    walk::file_allowed(std::path::Path::new(name), file_display, cli)
+    walk::file_allowed(&dir.join(name), file_display, cli)
 }
 
 fn search_fused(
@@ -581,7 +593,7 @@ fn fused_worker(
                 let dir_file = std::fs::File::open(&dir).ok();
                 for name in names {
                     let name_str = name.to_string_lossy();
-                    if !file_passes_filters(&name, &display, &name_str, &cli, &mut file_display) {
+                    if !file_passes_filters(&dir, &name, &display, &name_str, &cli, &mut file_display) {
                         continue;
                     }
                     let hit = search_listed_file(
@@ -627,7 +639,7 @@ fn fused_worker(
                 });
                 pending.fetch_add(1, Ordering::Relaxed);
             } else if entry.is_file
-                && file_passes_filters(&name, &display, &name_str, &cli, &mut file_display)
+                && file_passes_filters(&dir, &name, &display, &name_str, &cli, &mut file_display)
             {
                 files.push(name);
             }
@@ -637,7 +649,7 @@ fn fused_worker(
         let donate_after = files.len();
         for name in files.iter().take(donate_after) {
             let name_str = name.to_string_lossy();
-            let _ = file_passes_filters(name, &display, &name_str, &cli, &mut file_display);
+            let _ = file_passes_filters(&dir, name, &display, &name_str, &cli, &mut file_display);
             let hit = search_listed_file(
                 dir_file.as_ref(),
                 &dir,
@@ -935,7 +947,7 @@ fn search_sorted_subtree(
                 matched = true;
             }
         } else if entry.is_file
-            && walk::file_allowed(std::path::Path::new(&entry.name), &child_display, cli)
+            && walk::file_allowed(&dir.join(&entry.name), &child_display, cli)
         {
             let hit = if let Some(dir_file) = dir_file.as_ref() {
                 search_at_into(
@@ -1326,7 +1338,7 @@ fn decode_for_search(
     walked: bool,
 ) -> Result<Vec<u8>, String> {
     let mut owned = data.to_vec();
-    if cli.search_zip && zip::looks_compressed(path, data.get(..8).unwrap_or(data)) {
+    if cli.search_zip && zip::has_compression_magic(data.get(..8).unwrap_or(data)) {
         owned = zip::decompress_bytes(path, data)?;
     }
     let _ = walked;
@@ -1363,7 +1375,7 @@ fn search_stdin_input(
         );
         if rich::json_summary_wanted(cli) {
             rich::write_json_summary(&mut out, &stats, rich::elapsed_ns_since(run_start));
-        } else if cli.stats && !cli.quiet {
+        } else if cli.stats {
             rich::write_stats(&mut out, &stats, rich::elapsed_ns_since(run_start));
         }
         matched
@@ -1455,7 +1467,7 @@ fn search_rich_files(
     }
     if rich::json_summary_wanted(cli) {
         rich::write_json_summary(&mut out, &stats, rich::elapsed_ns_since(run_start));
-    } else if cli.stats && !cli.quiet {
+    } else if cli.stats {
         rich::write_stats(&mut out, &stats, rich::elapsed_ns_since(run_start));
     }
     if !cli.quiet || cli.stats || cli.json {

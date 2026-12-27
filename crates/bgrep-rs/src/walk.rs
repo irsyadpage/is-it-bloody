@@ -123,8 +123,19 @@ fn file_time(path: &Path, sort: SortMode) -> u64 {
         SortMode::Created | SortMode::CreatedRev => meta.created().ok(),
         _ => meta.modified().ok(),
     };
+    if matches!(sort, SortMode::Created | SortMode::CreatedRev) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let secs = meta.ctime();
+            let nanos = meta.ctime_nsec();
+            if secs >= 0 {
+                return (secs as u64).saturating_mul(1_000_000_000).saturating_add(nanos as u64);
+            }
+        }
+    }
     t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
 }
 
@@ -352,6 +363,9 @@ fn walk_dir_parallel(
     depth: usize,
     out: &mut Vec<SearchPath>,
 ) -> Result<(), String> {
+    if cli.max_depth.map(|max| depth >= max).unwrap_or(false) {
+        return Ok(());
+    }
     let entries = list_dir_raw(dir, cli)?;
     let mut dirs = Vec::new();
     for entry in entries {
@@ -415,6 +429,9 @@ fn walk_dir(
     depth: usize,
     out: &mut Vec<SearchPath>,
 ) -> Result<(), String> {
+    if cli.max_depth.map(|max| depth >= max).unwrap_or(false) {
+        return Ok(());
+    }
     let mut children = list_dir_raw(dir, cli)?;
     if cli.sort.is_path() {
         children.sort_by(|a, b| a.name.cmp(&b.name));
@@ -434,7 +451,7 @@ fn walk_dir(
             if should_enter_dir(dir, &name, depth + 1, cli) && (!cli.follow || remember_dir(&path)) {
                 walk_dir(&path, &child_display, cli, depth + 1, out)?;
             }
-        } else if entry.is_file && file_allowed(Path::new(&name), &child_display, cli) {
+        } else if entry.is_file && file_allowed(&dir.join(&name), &child_display, cli) {
             out.push(SearchPath {
                 fs_path: dir.join(&name),
                 display: child_display,
@@ -457,6 +474,27 @@ pub fn file_allowed(path: &Path, display: &str, cli: &Cli) -> bool {
         return false;
     }
     glob_allows(display, path, &cli.globs)
+}
+
+pub fn glob_whitelists(path: &Path, cli: &Cli) -> bool {
+    if cli.globs.is_empty() {
+        return false;
+    }
+    let display = path.to_string_lossy();
+    if !glob_allows(&display, path, &cli.globs) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let mut last_positive = false;
+    for g in &cli.globs {
+        if glob_hit(g, &display, &name) {
+            last_positive = !g.negated;
+        }
+    }
+    last_positive
 }
 
 fn glob_allows(display: &str, path: &Path, globs: &[GlobFilter]) -> bool {

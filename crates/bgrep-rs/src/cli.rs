@@ -184,6 +184,7 @@ pub struct Cli {
     pub paths: Vec<String>,
     pub mode: Mode,
     pub line_number: bool,
+    pub no_line_number: bool,
     pub with_filename: Option<bool>,
     pub quiet: bool,
     pub fixed: bool,
@@ -342,8 +343,14 @@ impl Cli {
                     "--invert-match" => cli.invert = true,
                     "--with-filename" => cli.with_filename = Some(true),
                     "--no-filename" => cli.with_filename = Some(false),
-                    "--line-number" => cli.line_number = true,
-                    "--no-line-number" => cli.line_number = false,
+                    "--line-number" => {
+                        cli.line_number = true;
+                        cli.no_line_number = false;
+                    }
+                    "--no-line-number" => {
+                        cli.line_number = false;
+                        cli.no_line_number = true;
+                    }
                     "--hidden" => cli.hidden = true,
                     "--no-hidden" => cli.hidden = false,
                     "--no-ignore" => cli.no_ignore = true,
@@ -576,7 +583,10 @@ impl Cli {
                 match c {
                     'h' => cli.help = true,
                     'V' => cli.version = true,
-                    'n' => cli.line_number = true,
+                    'n' => {
+                        cli.line_number = true;
+                        cli.no_line_number = false;
+                    }
                     'c' => cli.mode = Mode::Count,
                     'l' => cli.mode = Mode::FilesWithMatches,
                     'q' => cli.quiet = true,
@@ -605,7 +615,10 @@ impl Cli {
                         cli.word = false;
                     }
                     'v' => cli.invert = true,
-                    'N' => cli.line_number = false,
+                    'N' => {
+                        cli.line_number = false;
+                        cli.no_line_number = true;
+                    }
                     'H' => cli.with_filename = Some(true),
                     'I' => cli.with_filename = Some(false),
                     'o' => cli.only_matching = true,
@@ -753,9 +766,11 @@ impl Cli {
                 cli.with_filename = Some(true);
             }
             cli.line_number = true;
+            cli.no_line_number = false;
         }
         if cli.column {
             cli.line_number = true;
+            cli.no_line_number = false;
         }
         if !cli.cache {
             if std::env::var_os("BGREP_CACHE").map(|v| v == "1").unwrap_or(false) {
@@ -772,6 +787,7 @@ impl Cli {
             paths: Vec::new(),
             mode: Mode::Lines,
             line_number: false,
+            no_line_number: false,
             with_filename: None,
             quiet: false,
             fixed: false,

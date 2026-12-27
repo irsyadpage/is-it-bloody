@@ -30,6 +30,7 @@ pub struct Matcher {
 #[derive(Clone)]
 enum MatcherInner {
     Literal { needle: Vec<u8> },
+    EmptyWord { unicode: bool },
     Regex(Regex),
     Fancy(FancyRegex),
 }
@@ -40,6 +41,16 @@ impl Matcher {
         let mut pattern = cli.pattern.clone();
         if cli.fixed {
             pattern = regex_escape(&pattern);
+        }
+        if cli.word && cli.pattern.is_empty() && !cli.fixed {
+            return Ok(Self {
+                inner: MatcherInner::EmptyWord {
+                    unicode: !cli.no_unicode,
+                },
+                prefilters: Vec::new(),
+                invert: cli.invert,
+                max_count: cli.max_count,
+            });
         }
         if cli.word {
             pattern = format!(r"\b(?:{pattern})\b");
@@ -82,7 +93,12 @@ impl Matcher {
         }
 
         let regex = compile_default(&pattern, cli, ignore_case)?;
-        let prefilters = if !ignore_case && !cli.word && !cli.line_regexp && !cli.multiline {
+        let prefilters = if !ignore_case
+            && !cli.word
+            && !cli.line_regexp
+            && !cli.multiline
+            && !pattern_sets_ignore_case(&cli.pattern)
+        {
             regex_prefilters(&cli.pattern)
         } else {
             Vec::new()
@@ -109,7 +125,7 @@ impl Matcher {
         }
         match &self.inner {
             MatcherInner::Literal { needle } => Some(needle),
-            _ => None,
+            MatcherInner::EmptyWord { .. } | MatcherInner::Regex(_) | MatcherInner::Fancy(_) => None,
         }
     }
 
@@ -119,7 +135,9 @@ impl Matcher {
         }
         match &self.inner {
             MatcherInner::Regex(re) => Some(re),
-            _ => None,
+            MatcherInner::Literal { .. } | MatcherInner::EmptyWord { .. } | MatcherInner::Fancy(_) => {
+                None
+            }
         }
     }
 
@@ -145,6 +163,7 @@ impl Matcher {
             MatcherInner::Literal { needle } => {
                 needle.is_empty() || memchr::memmem::find(line, needle).is_some()
             }
+            MatcherInner::EmptyWord { unicode } => !empty_word_spans(line, *unicode).is_empty(),
             MatcherInner::Regex(re) => re.is_match(line),
             MatcherInner::Fancy(re) => {
                 let text = String::from_utf8_lossy(line);
@@ -154,11 +173,9 @@ impl Matcher {
     }
 
     pub fn find_all_spans(&self, line: &[u8]) -> Vec<Span> {
-        if self.invert {
-            return Vec::new();
-        }
         match &self.inner {
             MatcherInner::Literal { needle } => literal_spans(line, needle),
+            MatcherInner::EmptyWord { unicode } => empty_word_spans(line, *unicode),
             MatcherInner::Regex(re) => regex_spans(re, line),
             MatcherInner::Fancy(re) => fancy_spans(re, line),
         }
@@ -173,6 +190,7 @@ fn compile_default(pattern: &str, cli: &Cli, ignore_case: bool) -> Result<Regex,
     RegexBuilder::new(pattern)
         .case_insensitive(ignore_case)
         .multi_line(true)
+        .crlf(cli.crlf)
         .dot_matches_new_line(cli.multiline && cli.multiline_dotall)
         .unicode(!cli.no_unicode)
         .build()
@@ -210,6 +228,75 @@ fn has_backref(pattern: &str) -> bool {
         i += 1;
     }
     false
+}
+
+fn pattern_sets_ignore_case(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            let mut saw_i = false;
+            let mut disabled = false;
+            while j < bytes.len() && bytes[j] != b')' && bytes[j] != b':' {
+                if bytes[j] == b'-' {
+                    disabled = true;
+                } else if bytes[j] == b'i' {
+                    saw_i = true;
+                }
+                j += 1;
+            }
+            if saw_i && !disabled {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_word_char(ch: char, unicode: bool) -> bool {
+    if unicode {
+        ch == '_' || ch.is_alphanumeric()
+    } else {
+        ch == '_' || ch.is_ascii_alphanumeric()
+    }
+}
+
+fn empty_word_spans(line: &[u8], unicode: bool) -> Vec<Span> {
+    let text = String::from_utf8_lossy(line);
+    let mut chars: Vec<(usize, char)> = text.char_indices().collect();
+    if text.len() != line.len() {
+        chars = line
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, *b as char))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for idx in 0..=chars.len() {
+        let prev_word = idx
+            .checked_sub(1)
+            .and_then(|i| chars.get(i))
+            .map(|(_, ch)| is_word_char(*ch, unicode))
+            .unwrap_or(false);
+        let next_word = chars
+            .get(idx)
+            .map(|(_, ch)| is_word_char(*ch, unicode))
+            .unwrap_or(false);
+        if !prev_word && !next_word {
+            let at = chars.get(idx).map(|(i, _)| *i).unwrap_or(line.len());
+            out.push(Span {
+                start: at,
+                end: at,
+                caps: vec![Some((at, at))],
+                names: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 fn effective_ignore_case(cli: &Cli) -> bool {

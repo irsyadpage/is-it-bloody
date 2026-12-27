@@ -26,6 +26,15 @@ pub fn looks_compressed(path: &Path, head: &[u8]) -> bool {
     detect(path, head).is_some()
 }
 
+pub fn has_compression_magic(head: &[u8]) -> bool {
+    head.starts_with(&[0x1f, 0x8b])
+        || head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || head.starts_with(b"BZh")
+        || head.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
+        || head.starts_with(&[0x04, 0x22, 0x4d, 0x18])
+        || head.starts_with(&[0x1f, 0x9d])
+}
+
 pub fn decompress_file(path: &Path) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     stream_decoded(path, false, |chunk| {

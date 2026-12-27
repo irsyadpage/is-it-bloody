@@ -8,8 +8,8 @@ pub fn decode(data: &[u8], encoding: Encoding) -> Vec<u8> {
         Encoding::Auto => decode_auto(data),
         Encoding::Utf8 => strip_utf8_bom(data).to_vec(),
         Encoding::Utf16 => decode_utf16_auto(data),
-        Encoding::Utf16Le => utf16_to_utf8(data, false),
-        Encoding::Utf16Be => utf16_to_utf8(data, true),
+        Encoding::Utf16Le => decode_utf16_endian(data, false),
+        Encoding::Utf16Be => decode_utf16_endian(data, true),
         Encoding::Latin1 => latin1_to_utf8(data),
         Encoding::Windows1252 => cp1252_to_utf8(data),
     }
@@ -47,6 +47,16 @@ fn decode_auto(data: &[u8]) -> Vec<u8> {
 
 fn strip_utf8_bom(data: &[u8]) -> &[u8] {
     data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data)
+}
+
+fn decode_utf16_endian(data: &[u8], be: bool) -> Vec<u8> {
+    if data.starts_with(&[0xFE, 0xFF]) {
+        return utf16_to_utf8(&data[2..], true);
+    }
+    if data.starts_with(&[0xFF, 0xFE]) {
+        return utf16_to_utf8(&data[2..], false);
+    }
+    utf16_to_utf8(data, be)
 }
 
 fn decode_utf16_auto(data: &[u8]) -> Vec<u8> {

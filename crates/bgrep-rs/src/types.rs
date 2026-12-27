@@ -50,6 +50,10 @@ impl TypeTable {
         self.defs.retain(|(n, _)| n != name);
     }
 
+    pub fn known(&self, name: &str) -> bool {
+        self.defs.iter().any(|(n, _)| n == name)
+    }
+
     pub fn list_text(&self) -> String {
         let mut names: Vec<_> = self.defs.iter().collect();
         names.sort_by(|a, b| a.0.cmp(&b.0));
