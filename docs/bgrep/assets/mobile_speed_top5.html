@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>bgrep vs bgrep-rs — Speed (Mobile Top 5)</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600;700;800&display=swap" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 1080px;
+      height: 1350px;
+      overflow: hidden;
+      background: #090909;
+      color: #f2f2f2;
+      font-family: "Plus Jakarta Sans", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono {
+      font-family: "JetBrains Mono", "Cascadia Mono", ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .canvas {
+      position: relative;
+      width: 1080px;
+      height: 1350px;
+      padding: 44px 48px 34px 48px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background:
+        radial-gradient(circle at 14% 8%, rgba(220, 31, 58, 0.16), transparent 40%),
+        radial-gradient(circle at 86% 10%, rgba(255, 122, 24, 0.17), transparent 40%),
+        linear-gradient(180deg, #0b0b0c 0%, #090909 100%);
+    }
+    .canvas::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(255,255,255,0.024) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,0.024) 1px, transparent 1px);
+      background-size: 44px 44px;
+      pointer-events: none;
+    }
+    .z1 { position: relative; z-index: 1; }
+
+    .header {
+      padding-bottom: 22px;
+      border-bottom: 2px solid #222228;
+    }
+    .top-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .ink-mark {
+      position: relative;
+      display: inline-block;
+      isolation: isolate;
+      background: transparent;
+      color: #090909;
+      font-weight: 800;
+      font-size: 30px;
+      line-height: 1.15;
+      padding: 5px 14px;
+      letter-spacing: -0.01em;
+    }
+    .ink-mark::before {
+      content: "";
+      position: absolute;
+      inset: 0.02em -0.2ch;
+      z-index: -1;
+      border-radius: 3px;
+      pointer-events: none;
+    }
+    .ink-blood::before {
+      background: #dc1f3a;
+      filter: url(#bs-stamp-ink-blood);
+    }
+    .ink-rust::before {
+      background: #ff7a18;
+      filter: url(#bs-stamp-ink-rust);
+    }
+    .vs-pill {
+      color: #8a8a8a;
+      font-size: 20px;
+      font-weight: 800;
+      text-transform: uppercase;
+    }
+    .hero-pill {
+      position: relative;
+      isolation: isolate;
+      padding: 12px 20px;
+      text-align: right;
+    }
+    .hero-pill::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      border-radius: 10px;
+      background: #17171c;
+      border: 2.5px solid rgba(255, 122, 24, 0.72);
+      filter: url(#bs-stamp-ink-box);
+      pointer-events: none;
+    }
+    .hero-pill-big { font-size: 32px; font-weight: 800; color: #ff8c38; line-height: 1.05; }
+    .hero-pill-sub { font-size: 18px; color: #b4b2ac; margin-top: 2px; }
+
+    h1 {
+      font-size: 52px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      line-height: 1.08;
+      color: #f4f3ef;
+    }
+    .subtitle {
+      margin-top: 10px;
+      font-size: 25px;
+      color: #b4b2ac;
+    }
+
+    .panel {
+      flex: 1;
+      margin: 22px 0 18px 0;
+      background: rgba(18, 18, 21, 0.94);
+      border: 1px solid #26262c;
+      border-radius: 16px;
+      padding: 24px 28px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .row {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 12px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.06);
+    }
+    .row:last-child { border-bottom: none; }
+    .row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .row-name {
+      font-size: 32px;
+      font-weight: 750;
+      color: #f4f3ef;
+    }
+    .badge {
+      position: relative;
+      display: inline-block;
+      isolation: isolate;
+      font-size: 25px;
+      font-weight: 800;
+      padding: 4px 16px;
+      color: #090909;
+    }
+    .badge::before {
+      content: "";
+      position: absolute;
+      inset: 0.02em -0.14ch;
+      z-index: -1;
+      border-radius: 3px;
+      background: #ff7a18;
+      filter: url(#bs-stamp-ink-rust);
+      pointer-events: none;
+    }
+    .badge.tie {
+      color: #e3e1dd;
+    }
+    .badge.tie::before {
+      background: #35353d;
+      filter: url(#bs-stamp-ink-blood);
+    }
+
+    .bars {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .bar-line {
+      display: grid;
+      grid-template-columns: 150px 1fr 160px;
+      align-items: center;
+      gap: 14px;
+    }
+    .bar-lbl {
+      font-size: 24px;
+      font-weight: 700;
+      color: #b4b2ac;
+    }
+    .track {
+      height: 24px;
+      background: #1b1b20;
+      border-radius: 5px;
+      overflow: hidden;
+    }
+    .fill-blood { height: 100%; border-radius: 5px; background: linear-gradient(90deg, #b81830 0%, #dc1f3a 70%, #f4475f 100%); }
+    .fill-rust  { height: 100%; border-radius: 5px; background: linear-gradient(90deg, #d95b00 0%, #ff7a18 70%, #ffa04d 100%); }
+    .bar-val {
+      text-align: right;
+      font-size: 28px;
+      font-weight: 800;
+    }
+    .val-blood { color: #f4687a; }
+    .val-rust  { color: #ffa04d; }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 14px;
+      border-top: 2px solid #222228;
+      font-size: 22px;
+      color: #a1a1aa;
+    }
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      color: #f2f2f2;
+      font-weight: 700;
+    }
+    .leg { display: inline-flex; align-items: center; gap: 10px; }
+    .sw { width: 18px; height: 18px; border-radius: 3px; display: inline-block; filter: url(#bs-stamp-ink-blood); }
+    .sw.rust { filter: url(#bs-stamp-ink-rust); }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <filter id="bs-stamp-ink-blood" x="-18%" y="-35%" width="136%" height="170%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.024 0.046" numOctaves="2" seed="43" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="10.5" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+    <filter id="bs-stamp-ink-rust" x="-18%" y="-35%" width="136%" height="170%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.024 0.046" numOctaves="2" seed="19" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="10.5" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+    <filter id="bs-stamp-ink-box" x="-15%" y="-25%" width="130%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.020 0.038" numOctaves="2" seed="7" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="9.5" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+  </svg>
+  <div class="canvas">
+    <header class="header z1">
+      <div class="top-line">
+        <div class="brand-row">
+          <mark class="ink-mark ink-blood mono">bgrep</mark>
+          <span class="vs-pill mono">vs</span>
+          <mark class="ink-mark ink-rust mono">bgrep-rs</mark>
+        </div>
+        <div class="hero-pill">
+          <div class="hero-pill-big mono">8/9 faster · 1 tie</div>
+          <div class="hero-pill-sub mono">Up to 3.11× speedup</div>
+        </div>
+      </div>
+      <h1>Execution Speed (5 Key Tests)</h1>
+      <p class="subtitle">Wall-clock ms (lower is faster) · Identical stdout verified</p>
+    </header>
+
+    <main id="panel" class="panel z1"></main>
+
+    <footer class="footer z1">
+      <div class="legend">
+        <span class="leg"><span class="sw" style="background:#dc1f3a;"></span><span class="mono">bgrep</span> (Blood)</span>
+        <span class="leg"><span class="sw rust" style="background:#ff7a18;"></span><span class="mono">bgrep-rs</span> (Rust)</span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const DATA = [
+      { label: "Regex · 50 MB log (1T)",       blood: 130.554, rs: 42.010, ratio: "3.11× faster" },
+      { label: "Count · 10,000 files (MT)",    blood: 17.999,  rs: 10.764, ratio: "1.67× faster" },
+      { label: "pub fn · compiler tree (1T)",  blood: 44.987,  rs: 39.407, ratio: "1.14× faster" },
+      { label: "Count · --sort path (MT)",     blood: 14.335,  rs: 14.235, ratio: "1.01× faster" },
+      { label: "Count · 50 MB log (MT)",       blood: 5.415,   rs: 5.441,  ratio: "~1.00× tie" }
+    ];
+    const maxMs = Math.max(...DATA.flatMap(d => [d.blood, d.rs]));
+    document.getElementById("panel").innerHTML = DATA.map(d => {
+      const wB = Math.max(2.5, (d.blood / maxMs) * 100);
+      const wR = Math.max(2.5, (d.rs / maxMs) * 100);
+      const isTie = d.ratio.includes("tie");
+      return `
+        <div class="row">
+          <div class="row-top">
+            <span class="row-name">${d.label}</span>
+            <span class="badge ${isTie ? "tie" : ""} mono">${d.ratio}</span>
+          </div>
+          <div class="bars">
+            <div class="bar-line">
+              <span class="bar-lbl mono">bgrep</span>
+              <div class="track"><div class="fill-blood" style="width:${wB.toFixed(1)}%"></div></div>
+              <span class="bar-val val-blood mono">${d.blood.toFixed(1)} ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="bar-lbl mono">bgrep-rs</span>
+              <div class="track"><div class="fill-rust" style="width:${wR.toFixed(1)}%"></div></div>
+              <span class="bar-val val-rust mono">${d.rs.toFixed(1)} ms</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+  </script>
+</body>
+</html>

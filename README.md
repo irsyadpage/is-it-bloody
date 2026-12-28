@@ -34,6 +34,12 @@ The close port matched the same output and, on the 50 MB log, Blood's streaming 
 
 The other Blood tools have not been measured here yet.
 
+| Speed (`bgrep` vs. fast `bgrep-rs`) | Memory (`bgrep` vs. fast `bgrep-rs`) |
+|---|---|
+| ![Execution Speed](docs/bgrep/assets/bgrep_speed_mobile_top5.png) | ![Memory Usage](docs/bgrep/assets/bgrep_memory_mobile_top5.png) |
+
+*(Summary cards from the 27 December 2026 fast-implementation run; source HTML in [docs/bgrep/assets/](docs/bgrep/assets/).)*
+
 Read the caveats before quoting the table:
 
 - [docs/goal.md](docs/goal.md) — the question and the two implementations

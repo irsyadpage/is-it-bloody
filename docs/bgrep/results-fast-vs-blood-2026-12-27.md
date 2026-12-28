@@ -202,3 +202,13 @@ python3 bench/run.py \
 ```
 
 The runner writes `results.json` and `results.md` under the `--out` directory. Do not commit generated corpora or local timing output.
+
+## Visual summary cards
+
+Five representative workloads comparing Blood `bgrep` (Blood tool) against `bgrep-rs` (fast implementation) from the tables above:
+
+| Execution speed | Memory usage (Peak RSS) |
+|---|---|
+| ![Execution Speed](assets/bgrep_speed_mobile_top5.png) | ![Memory Usage](assets/bgrep_memory_mobile_top5.png) |
+
+Source HTML templates: [mobile_speed_top5.html](assets/mobile_speed_top5.html) and [mobile_memory_top5.html](assets/mobile_memory_top5.html).
