@@ -4,7 +4,7 @@ Blood's language repository publishes a CLI suite of ten tools. Each tool is com
 
 Each lane eventually has two implementations: a close port of the Blood tool, and a fast implementation in the comparison language. See [goal.md](goal.md) and [roadmap.md](roadmap.md).
 
-The first lane in progress is `bgrep`. `bgrep-rs` is the fast implementation. The close port is not written yet. The other nine tools are listed here so the scope of the project is visible.
+The first lane in progress is `bgrep`. Both `bgrep-rs-port` (the close port) and `bgrep-rs` (the fast implementation) are implemented and benchmarked. The other nine tools are listed here so the scope of the project is visible.
 
 Blood also ships other apps, such as `bbat` and `bcsv`. Those are outside the published CLI suite, and they are outside the current plan.
 
@@ -12,7 +12,7 @@ Blood also ships other apps, such as `bbat` and `bcsv`. Those are outside the pu
 
 | Blood tool | Compared with | Close port | Fast implementation |
 |---|---|---|---|
-| `bgrep` | ripgrep | Not started | `bgrep-rs`, benchmarked |
+| `bgrep` | ripgrep | `bgrep-rs-port`, benchmarked | `bgrep-rs`, benchmarked |
 
 The nine `bgrep` workloads are:
 

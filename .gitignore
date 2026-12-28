@@ -4,7 +4,7 @@
 # Benchmark corpus and receipts generated on this machine
 /bench/corpus/
 /bench/compiler/
-/bench/out/
+/bench/out*/
 *.log
 
 # OS / editor

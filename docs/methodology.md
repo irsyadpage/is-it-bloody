@@ -2,7 +2,7 @@
 
 A timing is recorded only after the programs have done the same work.
 
-The same rules apply to every Blood CLI tool. Only the fast `bgrep` implementation has been run so far. Later lanes change the rival and the workloads; they do not change the fairness rules.
+The same rules apply to every Blood CLI tool. Both the close port and the fast `bgrep` implementation have been run so far. Later lanes change the rival and the workloads; they do not change the fairness rules.
 
 The project goal and the two-implementation plan are in [goal.md](goal.md).
 

@@ -7,7 +7,7 @@
       "rival": "rg",
       "close_port": "bgrep-rs-port",
       "fast_implementation": "bgrep-rs",
-      "status": "fast_implementation_measured",
+      "status": "both_implementations_measured",
       "workloads": "bench/bgrep/workloads.json"
     },
     {

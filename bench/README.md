@@ -4,7 +4,7 @@ This directory generates Blood's CLI-suite corpus, checks output, and times a co
 
 The first lane in progress is `bgrep`. Later tools will add `bench/<tool>/workloads.json` and keep using the same corpus generator.
 
-Each lane eventually times two local implementations: a close port and a fast implementation. Today the runner knows only the fast `bgrep` binary, `bgrep-rs`.
+Each lane eventually times two local implementations: a close port and a fast implementation. Today the runner supports `bgrep-rs` and `bgrep-rs-port` for the `bgrep` lane.
 
 ## Requirements
 
@@ -25,10 +25,10 @@ Compiler-tree searches need a `compiler/` directory. Pass it with `--compiler`.
 
 ## Run the `bgrep` lane
 
-Build the fast Rust implementation first:
+Build both Rust implementations first:
 
 ```sh
-cargo build --release -p bgrep-rs
+cargo build --release --workspace
 ```
 
 Then:
@@ -39,6 +39,7 @@ python3 bench/run.py \
   --corpus bench/corpus \
   --compiler /path/to/compiler \
   --bgrep-rs target/release/bgrep-rs \
+  --bgrep-rs-port target/release/bgrep-rs-port \
   --rg rg \
   --bgrep bgrep
 ```
@@ -59,7 +60,7 @@ The runner sets `LC_ALL=C`. It times a command only after that command matches t
 
 Each timed command is a subprocess with a known PID. A monitor samples that PID about 100 times per second. The report gives mean and standard deviation.
 
-When `bgrep-rs-port` exists, the runner should time that binary in the same lane, under its own column.
+When `bgrep-rs-port` is built, the runner times that binary in the same lane under its own column (unless omitted).
 
 ## Reports
 

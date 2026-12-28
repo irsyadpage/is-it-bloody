@@ -91,19 +91,4 @@ Compare these binaries on the same machine and the same files:
 
 If the fast implementation matches Blood, the language is not required for that speed. If the close port also matches Blood, the strategy is available outside Blood. If both lose to Blood by a clear margin, look next at Blood's compiler, runtime, and any remaining algorithmic differences.
 
-## Status
-
-| Blood tool | Usual rival | Close port | Fast implementation | Benchmark |
-|---|---|---|---|---|
-| `bgrep` | `rg` | `bgrep-rs-port` is in this repo | `bgrep-rs` is in this repo | Nine workloads, parity checked for both |
-| `bfd` | `fd` | Not started | Not started | Not started |
-| `bjq` | `jq` | Not started | Not started | Not started |
-| `bawk` | `mawk` / `gawk` | Not started | Not started | Not started |
-| `bdiff` | `diff` | Not started | Not started | Not started |
-| `bwc` | `wc` | Not started | Not started | Not started |
-| `bsed` | `sed` | Not started | Not started | Not started |
-| `bsort` | `sort` | Not started | Not started | Not started |
-| `bdu` | `du` | Not started | Not started | Not started |
-| `bhash` | `sha256sum` | Not started | Not started | Not started |
-
 This is a measurement project. The useful result is a comparison a reader can rerun, not a slogan.

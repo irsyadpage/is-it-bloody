@@ -30,8 +30,6 @@ Next `bgrep` work, in order:
 2. Keep improving `bgrep-rs` as the fast implementation: correctness, parity, and speed.
 3. After those `bgrep` results are stable, start the next CLI-suite tool.
 
-Until the close port exists, describe `bgrep-rs` as the fast implementation, not as a copy of Blood `bgrep`.
-
 ## Later tools
 
 After `bgrep` has both implementations and an updated results page, add the remaining CLI-suite tools in this order unless a later decision changes it:
